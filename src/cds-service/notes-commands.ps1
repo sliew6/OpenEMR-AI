@@ -19,8 +19,8 @@ public class TrustAllCertsPolicy : ICertificatePolicy {
 
 $body = @{
     grant_type    = "password"
-    client_id     = "asfgMr6t6pzVAvR4Ex2sAwyXNDyZbMKcMyHcYXNA9x4"
-    client_secret = "LTM8W1WfwD2TLSLmvrzdBWzgDt8bfc9DZYjpm2zOPP-0JhMxw_W-ZmBCDiThwevsKRQ1xoFQlMWZAEKal5AWfQ"
+    client_id     = "[YOUR_ID]"
+    client_secret = "[YOUR_SECRET]"
     user_role     = "users"
     username      = "admin"
     password      = "pass"
