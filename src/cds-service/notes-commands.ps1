@@ -19,8 +19,8 @@ public class TrustAllCertsPolicy : ICertificatePolicy {
 
 $body = @{
     grant_type    = "password"
-    client_id     = "asfgMr6t6pzVAvR4Ex2sAwyXNDyZbMKcMyHcYXNA9x4"
-    client_secret = "LTM8W1WfwD2TLSLmvrzdBWzgDt8bfc9DZYjpm2zOPP-0JhMxw_W-ZmBCDiThwevsKRQ1xoFQlMWZAEKal5AWfQ"
+    client_id     = "[YOUR_ID]"
+    client_secret = "[YOUR_SECRET]"
     user_role     = "users"
     username      = "admin"
     password      = "pass"
@@ -33,4 +33,4 @@ Invoke-RestMethod -Uri "https://localhost:8443/oauth2/default/token" -Method Pos
 
 curl.exe -k -s -X POST "https://127.0.0.1" `
   -H "Content-Type: application/x-www-form-urlencoded" `
-  -d "grant_type=password&client_id=asfgMr6t6pzVAvR4Ex2sAwyXNDyZbMKcMyHcYXNA9x4&client_secret=LTM8W1WfwD2TLSLmvrzdBWzgDt8bfc9DZYjpm2zOPP-0JhMxw_W-ZmBCDiThwevsKRQ1xoFQlMWZAEKal5AWfQ&user_role=users&username=admin&password=pass&scope=openid+fhirUser+api:fhir+user/Patient.read+user/Condition.read+user/Observation.read+user/MedicationRequest.read"
+  -d "grant_type=password&client_id=[YOUR_ID]&client_secret=[YOUR_SECRET]&user_role=users&username=admin&password=pass&scope=openid+fhirUser+api:fhir+user/Patient.read+user/Condition.read+user/Observation.read+user/MedicationRequest.read"

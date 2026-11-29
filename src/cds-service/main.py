@@ -42,7 +42,7 @@ OPENEMR_SCOPES = os.getenv(
     "openid fhirUser api:fhir user/Patient.read user/Condition.read user/Observation.read user/MedicationRequest.read",
 )
 LMSTUDIO_BASE_URL = os.getenv("LMSTUDIO_BASE_URL", "http://localhost:1234/v1").rstrip("/")
-MODEL_ID = os.getenv("LMSTUDIO_MODEL", "gemma-3-4b-it-abliterated")
+MODEL_ID = os.getenv("LMSTUDIO_MODEL", "gemma-3-4b")
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 INDEX_HTML_PATH = STATIC_DIR / "index.html"
