@@ -1,0 +1,11 @@
+fastapi
+uvicorn
+httpx
+openai
+pydantic
+numpy
+pypdf
+fastembed
+PyJWT
+cryptography
+PyYAML
