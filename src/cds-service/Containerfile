@@ -1,0 +1,13 @@
+FROM python:3.12-slim@sha256:REPLACE_WITH_PINNED_DIGEST
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=0
+WORKDIR /app
+COPY requirements.lock requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.lock
+COPY . .
+# Pre-cache the embedding model at build time (production runs with HF_HUB_OFFLINE=1, no runtime downloads).
+RUN FASTEMBED_CACHE_DIR=/app/data/fastembed_cache python scripts/precache_model.py \
+ && useradd --system --uid 10001 app && mkdir -p /app/data && chown -R app /app/data
+USER app
+ENV HF_HUB_OFFLINE=1 FASTEMBED_CACHE_DIR=/app/data/fastembed_cache DATA_DIR=/app/data
+EXPOSE 8080
+CMD ["uvicorn", "main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8080"]

@@ -1,0 +1,152 @@
+max_review_age_days: 180
+items:
+- name: PyJWT
+  version: 2.15.0
+  kind: python-package
+  intended_use: id_token signature/claims validation
+  last_anomaly_review: null
+- name: PyYAML
+  version: 6.0.3
+  kind: python-package
+  intended_use: Release-gate records
+  last_anomaly_review: null
+- name: anyio
+  version: 4.15.1
+  kind: python-package
+  intended_use: transitive dependency
+  last_anomaly_review: null
+- name: cryptography
+  version: 50.0.1
+  kind: python-package
+  intended_use: JWT RSA verification
+  last_anomaly_review: null
+- name: fastapi
+  version: 0.165.0
+  kind: python-package
+  intended_use: HTTP service, validation, SSE
+  last_anomaly_review: null
+- name: fastembed
+  version: 0.9.1
+  kind: python-package
+  intended_use: Local embeddings (offline cache)
+  last_anomaly_review: null
+- name: h11
+  version: 0.16.0
+  kind: python-package
+  intended_use: transitive dependency
+  last_anomaly_review: null
+- name: httpcore
+  version: 1.0.9
+  kind: python-package
+  intended_use: transitive dependency
+  last_anomaly_review: null
+- name: httpx
+  version: 0.29.0
+  kind: python-package
+  intended_use: OpenEMR FHIR/OAuth client
+  last_anomaly_review: null
+- name: huggingface_hub
+  version: 1.33.0
+  kind: python-package
+  intended_use: transitive dependency
+  last_anomaly_review: null
+- name: loguru
+  version: 0.7.3
+  kind: python-package
+  intended_use: transitive dependency
+  last_anomaly_review: null
+- name: mmh3
+  version: 5.3.1
+  kind: python-package
+  intended_use: transitive dependency
+  last_anomaly_review: null
+- name: numpy
+  version: 2.5.3
+  kind: python-package
+  intended_use: Embedding math
+  last_anomaly_review: null
+- name: onnxruntime
+  version: 1.29.0
+  kind: python-package
+  intended_use: Embedding model runtime
+  last_anomaly_review: null
+- name: openai
+  version: 3.62.2
+  kind: python-package
+  intended_use: Client for the local OpenAI-compatible endpoint only
+  last_anomaly_review: null
+- name: pillow
+  version: 12.3.0
+  kind: python-package
+  intended_use: transitive dependency
+  last_anomaly_review: null
+- name: py_rust_stemmers
+  version: 0.1.8
+  kind: python-package
+  intended_use: transitive dependency
+  last_anomaly_review: null
+- name: pydantic
+  version: 2.13.5
+  kind: python-package
+  intended_use: Request validation
+  last_anomaly_review: null
+- name: pydantic_core
+  version: 2.46.5
+  kind: python-package
+  intended_use: transitive dependency
+  last_anomaly_review: null
+- name: pypdf
+  version: 6.17.0
+  kind: python-package
+  intended_use: PDF attachment text extraction
+  last_anomaly_review: null
+- name: requests
+  version: 2.34.2
+  kind: python-package
+  intended_use: transitive dependency
+  last_anomaly_review: null
+- name: starlette
+  version: 1.7.0
+  kind: python-package
+  intended_use: ASGI framework (FastAPI dependency)
+  last_anomaly_review: null
+- name: tokenizers
+  version: 0.23.3
+  kind: python-package
+  intended_use: transitive dependency
+  last_anomaly_review: null
+- name: tqdm
+  version: 4.70.1
+  kind: python-package
+  intended_use: transitive dependency
+  last_anomaly_review: null
+- name: uvicorn
+  version: 0.54.0
+  kind: python-package
+  intended_use: ASGI server
+  last_anomaly_review: null
+- name: BAAI/bge-small-en-v1.5
+  version: 'model file digest: RECORD (scripts/precache_model.py)'
+  kind: embedding-model
+  intended_use: Local retrieval embeddings
+  last_anomaly_review: null
+- name: SQLite (with FTS5)
+  version: from base image
+  kind: library
+  intended_use: app.db and per-patient indexes
+  last_anomaly_review: null
+- name: python base image
+  version: RECORD pinned digest
+  kind: container-image
+  intended_use: Runtime
+  last_anomaly_review: null
+- name: LM Studio runtime + configured LLM
+  version: RECORD runtime version and model identifier
+  kind: llm
+  intended_use: Local inference (evaluated on fixtures, not anomaly lists)
+  last_anomaly_review: null
+- name: OpenEMR
+  version: RECORD target version
+  kind: external-system
+  intended_use: FHIR data source and OAuth provider
+  last_anomaly_review: null

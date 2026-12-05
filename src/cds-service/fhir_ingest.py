@@ -1,14 +1,20 @@
+"""FHIR fetch, filtering, snapshot and chunk building (SRS-MVP-DAT-001..005, SEC-010/011)."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import html
 import io
 import re
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlsplit
 
+import httpx
 from pypdf import PdfReader
 
 from rag_store import ChunkRecord, make_content_hash
+
+FhirGet = Callable[[str], Awaitable[tuple[int, dict[str, Any]]]]
 
 OPTIONAL_RAG_RESOURCES: tuple[tuple[str, str], ...] = (
     ("allergies", "AllergyIntolerance"),
@@ -17,6 +23,14 @@ OPTIONAL_RAG_RESOURCES: tuple[tuple[str, str], ...] = (
     ("documents", "DocumentReference"),
     ("procedures", "Procedure"),
 )
+
+BUNDLE_KEYS = ("conditions", "observations", "medications", "allergies", "encounters",
+               "diagnostic_reports", "documents", "procedures")
+
+
+def fhir_url(base: str, resource: str, **params: Any) -> str:
+    """Build a FHIR URL with query parameters encoded by httpx (SRS-MVP-SEC-010)."""
+    return str(httpx.URL(f"{base}/{resource}", params={k: v for k, v in params.items() if v is not None}))
 
 
 # --- Shared FHIR Resource Formatting Helpers ---
@@ -27,9 +41,7 @@ def extract_patient_name(patient: dict[str, Any]) -> str:
         primary = names[0]
         if primary.get("text"):
             return str(primary["text"])
-        given = " ".join(primary.get("given") or [])
-        family = primary.get("family") or ""
-        full = f"{given} {family}".strip()
+        full = f"{' '.join(primary.get('given') or [])} {primary.get('family') or ''}".strip()
         if full:
             return full
     return f"Patient {patient.get('id', 'Unknown')}"
@@ -37,11 +49,8 @@ def extract_patient_name(patient: dict[str, Any]) -> str:
 
 def extract_patient_mrn(patient: dict[str, Any]) -> str | None:
     for ident in patient.get("identifier") or []:
-        if not isinstance(ident, dict):
-            continue
-        val = ident.get("value")
-        if val:
-            return str(val)
+        if isinstance(ident, dict) and ident.get("value"):
+            return str(ident["value"])
     return None
 
 
@@ -71,6 +80,9 @@ def extract_status_code(status_obj: Any) -> str:
     if isinstance(status_obj, str):
         return status_obj
     if isinstance(status_obj, dict):
+        for coding in status_obj.get("coding") or []:
+            if isinstance(coding, dict) and coding.get("code"):
+                return str(coding["code"])
         return extract_code_display(status_obj)
     return ""
 
@@ -88,6 +100,52 @@ def extract_resource_date(res: dict[str, Any]) -> str:
     return ""
 
 
+def is_entered_in_error(res: dict[str, Any]) -> bool:
+    """SRS-MVP-DAT-004: status, clinicalStatus or verificationStatus == entered-in-error."""
+    for key in ("status", "clinicalStatus", "verificationStatus"):
+        val = res.get(key)
+        if val is None:
+            continue
+        if isinstance(val, str):
+            if val.lower() == "entered-in-error":
+                return True
+        elif isinstance(val, dict):
+            for coding in val.get("coding") or []:
+                if isinstance(coding, dict) and str(coding.get("code", "")).lower() == "entered-in-error":
+                    return True
+            if str(val.get("text", "")).lower() == "entered-in-error":
+                return True
+    return False
+
+
+def filter_entered_in_error(bundle: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    removed = 0
+    out = dict(bundle)
+    for key in BUNDLE_KEYS:
+        b = bundle.get(key)
+        if not isinstance(b, dict):
+            continue
+        kept = []
+        for item in b.get("entry") or []:
+            res = (item or {}).get("resource") or {}
+            if isinstance(res, dict) and is_entered_in_error(res):
+                removed += 1
+                continue
+            kept.append(item)
+        out[key] = {**b, "entry": kept}
+    return out, removed
+
+
+def format_reference_range(res: dict[str, Any]) -> str:
+    ranges = res.get("referenceRange") or []
+    if isinstance(ranges, list) and ranges and isinstance(ranges[0], dict):
+        low = (ranges[0].get("low") or {}).get("value")
+        high = (ranges[0].get("high") or {}).get("value")
+        if low is not None or high is not None:
+            return f"{'' if low is None else low}-{'' if high is None else high}"
+    return ""
+
+
 def format_fhir_entry_line(res: dict[str, Any]) -> str:
     rtype = res.get("resourceType", "Resource")
     code_obj = res.get("code") or res.get("medicationCodeableConcept") or res.get("type")
@@ -97,32 +155,37 @@ def format_fhir_entry_line(res: dict[str, Any]) -> str:
     code_text = extract_code_display(code_obj) if isinstance(code_obj, dict) else "Unknown"
 
     details: list[str] = []
-    if "valueQuantity" in res and isinstance(res["valueQuantity"], dict):
+    if isinstance(res.get("valueQuantity"), dict):
         vq = res["valueQuantity"]
-        unit = vq.get("unit", "")
-        details.append(f"value={vq.get('value')} {unit}".strip())
+        details.append(f"value={vq.get('value')} {vq.get('unit') or vq.get('code') or ''}".strip())
     elif "valueString" in res:
         details.append(f"value={res['valueString']}")
     elif "valueCodeableConcept" in res:
         details.append(f"value={extract_code_display(res['valueCodeableConcept'])}")
 
     if rtype == "Condition":
-        c_status = extract_status_code(res.get("clinicalStatus"))
-        if c_status:
-            details.append(f"status={c_status}")
+        for label, key in (("status", "clinicalStatus"), ("verification", "verificationStatus")):
+            v = extract_status_code(res.get(key))
+            if v:
+                details.append(f"{label}={v}")
     elif rtype == "Observation":
         interps = res.get("interpretation") or []
         if isinstance(interps, list) and interps:
-            details.append(f"interp={extract_code_display(interps[0])}")
+            first = interps[0]
+            codes = [c.get("code") for c in (first.get("coding") or []) if isinstance(c, dict) and c.get("code")]
+            details.append(f"interp={codes[0] if codes else extract_code_display(first)}")
+        rr = format_reference_range(res)
+        if rr:
+            details.append(f"range={rr}")
+        if res.get("status"):
+            details.append(f"status={res['status']}")
     elif rtype == "MedicationRequest":
         m_status = extract_status_code(res.get("status"))
         if m_status:
             details.append(f"status={m_status}")
         dosages = res.get("dosageInstruction") or []
-        if isinstance(dosages, list) and dosages and isinstance(dosages[0], dict):
-            dosage_text = dosages[0].get("text")
-            if dosage_text:
-                details.append(f"sig={dosage_text}")
+        if isinstance(dosages, list) and dosages and isinstance(dosages[0], dict) and dosages[0].get("text"):
+            details.append(f"sig={dosages[0]['text']}")
     elif rtype == "AllergyIntolerance":
         a_status = extract_status_code(res.get("clinicalStatus"))
         if a_status:
@@ -137,35 +200,19 @@ def format_fhir_entry_line(res: dict[str, Any]) -> str:
     r_date = extract_resource_date(res)
     if r_date:
         details.append(f"date={r_date}")
-
     suffix = f" ({'; '.join(details)})" if details else ""
     return f"- [{rtype}] {code_text}{suffix}"
 
 
-def summarize_fhir_data(data: dict[str, Any]) -> str:
-    lines: list[str] = []
-    patient = data.get("patient", {})
-    if isinstance(patient, dict) and patient.get("resourceType") == "Patient":
-        card = format_patient_card(patient)
-        mrn_part = f", MRN={card['mrn']}" if card["mrn"] else ""
-        lines.append(
-            f"Patient: {card['name']} (id={card['id']}{mrn_part}, gender={card['gender']}, birthDate={card['birthDate']})"
-        )
-
-    for key in ("allergies", "conditions", "observations", "medications"):
-        bundle = data.get(key, {})
-        entries = bundle.get("entry", []) if isinstance(bundle, dict) else []
-        for item in entries:
-            res = item.get("resource", {})
-            if isinstance(res, dict):
-                lines.append(format_fhir_entry_line(res))
-
-    return "\n".join(lines) if lines else "No clinical records found for this patient."
+def _patient_line(patient: dict[str, Any]) -> str:
+    card = format_patient_card(patient)
+    mrn_part = f", MRN={card['mrn']}" if card["mrn"] else ""
+    return f"Patient: {card['name']} (id={card['id']}{mrn_part}, gender={card['gender']}, birthDate={card['birthDate']})"
 
 
 def count_bundle_resources(data: dict[str, Any]) -> dict[str, int]:
     counts: dict[str, int] = {}
-    for key in ("conditions", "observations", "medications", "allergies", "encounters", "diagnostic_reports", "documents", "procedures"):
+    for key in BUNDLE_KEYS:
         bundle = data.get(key, {})
         entries = bundle.get("entry", []) if isinstance(bundle, dict) else []
         if key in ("conditions", "observations", "medications") or entries:
@@ -177,83 +224,102 @@ def count_bundle_resources(data: dict[str, Any]) -> dict[str, int]:
 
 def scope_allows_resource(scopes_str: str, resource_type: str) -> bool:
     tokens = set(scopes_str.split())
-    return (
-        f"user/{resource_type}.read" in tokens
-        or f"user/{resource_type}.*" in tokens
-        or "user/*.*" in tokens
-        or "system/*.*" in tokens
-    )
+    return f"user/{resource_type}.read" in tokens or f"user/{resource_type}.*" in tokens
 
 
 async def fetch_paginated_bundle(
-    initial_url: str,
-    fhir_get: Callable[[str], Awaitable[tuple[int, dict[str, Any]]]],
-    max_pages: int = 10,
-) -> tuple[int, dict[str, Any]]:
+    initial_url: str, fhir_get: FhirGet, max_pages: int = 10
+) -> tuple[int, dict[str, Any], bool]:
+    """Returns (first_status, merged_bundle, truncated). `truncated` is True if more pages remained."""
     next_url: str | None = initial_url
-    all_entries: list[dict[str, Any]] = []
+    entries_all: list[dict[str, Any]] = []
     first_status = 200
     visited: set[str] = set()
+    truncated = False
 
     for page_idx in range(max_pages):
         if not next_url or next_url in visited:
+            next_url = None
             break
         visited.add(next_url)
         status, bundle = await fhir_get(next_url)
         if page_idx == 0:
             first_status = status
         if status != 200 or not isinstance(bundle, dict):
+            if page_idx > 0:
+                truncated = True  # a later page failed: data is incomplete
+            next_url = None
             break
-
         entries = bundle.get("entry") or []
         if isinstance(entries, list):
-            all_entries.extend(entries)
-
+            entries_all.extend(entries)
         next_url = None
         for link in bundle.get("link") or []:
             if isinstance(link, dict) and link.get("relation") == "next" and link.get("url"):
                 next_url = str(link["url"])
                 break
+    if next_url and next_url not in visited:
+        truncated = True
+    return first_status, {"resourceType": "Bundle", "entry": entries_all}, truncated
 
-    return first_status, {"resourceType": "Bundle", "entry": all_entries}
 
-
-def extract_attachment_text(raw_bytes: bytes, content_type: str) -> str:
+def extract_attachment_text(raw_bytes: bytes, content_type: str, max_pdf_pages: int = 50) -> str:
     ctype = (content_type or "").lower()
     if "pdf" in ctype or raw_bytes.startswith(b"%PDF"):
-        try:
-            reader = PdfReader(io.BytesIO(raw_bytes))
-            pages = [page.extract_text() or "" for page in reader.pages]
-            return "\n".join(p.strip() for p in pages if p.strip()).strip()
-        except Exception:
-            return ""
+        reader = PdfReader(io.BytesIO(raw_bytes))
+        pages = [p.extract_text() or "" for p in reader.pages[:max_pdf_pages]]
+        return "\n".join(p.strip() for p in pages if p.strip()).strip()
     if "html" in ctype:
         decoded = raw_bytes.decode("utf-8", errors="replace")
-        stripped = re.sub(r"<[^>]+>", " ", decoded)
+        stripped = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", decoded, flags=re.S | re.I)
+        stripped = re.sub(r"<[^>]+>", " ", stripped)
         return re.sub(r"\s+", " ", html.unescape(stripped)).strip()
     if ctype.startswith("text/") or "xml" in ctype or "json" in ctype or not ctype:
         return raw_bytes.decode("utf-8", errors="replace").strip()
     return ""
 
 
+def is_allowed_binary_url(url: str, fhir_base: str) -> bool:
+    """SRS-MVP-SEC-011: scheme, netloc and base path must match on a segment boundary."""
+    u, b = urlsplit(url), urlsplit(fhir_base)
+    if (u.scheme, u.netloc) != (b.scheme, b.netloc):
+        return False
+    base_path = b.path.rstrip("/")
+    path = u.path
+    if ".." in path.split("/"):
+        return False
+    return path == base_path or path.startswith(base_path + "/")
+
+
+class AttachmentTooLarge(Exception):
+    pass
+
+
+async def _parse_with_limits(raw: bytes, ctype: str, max_bytes: int, max_pages: int, timeout: float) -> str:
+    if len(raw) > max_bytes:
+        raise AttachmentTooLarge(f"attachment exceeds {max_bytes} bytes")
+    return await asyncio.wait_for(asyncio.to_thread(extract_attachment_text, raw, ctype, max_pages), timeout)
+
+
 async def fetch_attachment_texts(
     bundle: dict[str, Any],
     fhir_base: str,
-    fhir_get: Callable[[str], Awaitable[tuple[int, dict[str, Any]]]],
+    fhir_get: FhirGet,
     allow_binary_fetch: bool,
-) -> dict[str, str]:
-    """Extract inline or Binary-linked attachment text for DocumentReference & DiagnosticReport."""
+    max_bytes: int = 5_000_000,
+    max_pdf_pages: int = 50,
+    parse_timeout: float = 10.0,
+) -> tuple[dict[str, str], list[str]]:
     extracted: dict[str, str] = {}
+    warnings: list[str] = []
 
     for key in ("documents", "diagnostic_reports"):
-        entries = (bundle.get(key) or {}).get("entry") or []
-        for item in entries:
-            res = item.get("resource") or {}
+        for item in (bundle.get(key) or {}).get("entry") or []:
+            res = (item or {}).get("resource") or {}
             rtype = res.get("resourceType", "")
             rid = str(res.get("id") or "")
             if not rid:
                 continue
-
             attachments: list[dict[str, Any]] = []
             if rtype == "DocumentReference":
                 for content in res.get("content") or []:
@@ -261,123 +327,137 @@ async def fetch_attachment_texts(
                     if isinstance(att, dict):
                         attachments.append(att)
             elif rtype == "DiagnosticReport":
-                for att in res.get("presentedForm") or []:
-                    if isinstance(att, dict):
-                        attachments.append(att)
+                attachments.extend(a for a in (res.get("presentedForm") or []) if isinstance(a, dict))
 
             texts: list[str] = []
-            for att in attachments:
+            for n, att in enumerate(attachments):
+                label = f"{rtype}:{rid}#{n}"
                 ctype = str(att.get("contentType") or "")
-                if att.get("data"):
-                    try:
+                try:
+                    if att.get("data"):
+                        if len(str(att["data"])) * 3 // 4 > max_bytes + 4:
+                            raise AttachmentTooLarge(f"attachment exceeds {max_bytes} bytes")
                         raw = base64.b64decode(att["data"], validate=False)
-                        text = extract_attachment_text(raw, ctype)
-                        if text:
-                            texts.append(text)
-                    except Exception:
-                        pass
-                elif att.get("url") and allow_binary_fetch:
-                    att_url = str(att["url"])
-                    if att_url.startswith("Binary/"):
-                        att_url = f"{fhir_base}/{att_url}"
-                    if att_url.startswith(fhir_base):
+                        text = await _parse_with_limits(raw, ctype, max_bytes, max_pdf_pages, parse_timeout)
+                    elif att.get("url"):
+                        if not allow_binary_fetch:
+                            warnings.append(f"Attachment {label} skipped: scope 'user/Binary.read' not enabled.")
+                            continue
+                        att_url = str(att["url"])
+                        if not urlsplit(att_url).scheme:
+                            att_url = f"{fhir_base}/{att_url.lstrip('/')}"
+                        if not is_allowed_binary_url(att_url, fhir_base):
+                            warnings.append(f"Attachment {label} skipped: URL outside the OpenEMR FHIR base.")
+                            continue
                         status, bin_res = await fhir_get(att_url)
-                        if status == 200 and isinstance(bin_res, dict) and bin_res.get("data"):
-                            try:
-                                raw = base64.b64decode(bin_res["data"], validate=False)
-                                text = extract_attachment_text(raw, str(bin_res.get("contentType") or ctype))
-                                if text:
-                                    texts.append(text)
-                            except Exception:
-                                pass
-
+                        if status != 200 or not isinstance(bin_res, dict) or not bin_res.get("data"):
+                            warnings.append(f"Attachment {label} could not be fetched (HTTP {status}).")
+                            continue
+                        raw = base64.b64decode(bin_res["data"], validate=False)
+                        text = await _parse_with_limits(
+                            raw, str(bin_res.get("contentType") or ctype), max_bytes, max_pdf_pages, parse_timeout
+                        )
+                    else:
+                        continue
+                    if text:
+                        texts.append(text)
+                except AttachmentTooLarge as exc:
+                    warnings.append(f"Attachment {label} skipped: {exc}.")
+                except asyncio.TimeoutError:
+                    warnings.append(f"Attachment {label} skipped: text extraction timed out.")
+                except Exception as exc:  # per-attachment failure never aborts the sync
+                    warnings.append(f"Attachment {label} skipped: {type(exc).__name__}.")
             if texts:
                 extracted[f"{rtype}:{rid}"] = "\n\n".join(texts)
-
-    return extracted
+    return extracted, warnings
 
 
 async def fetch_full_patient_bundle(
     patient_id: str,
     fhir_base: str,
     active_scopes: str,
-    fhir_get: Callable[[str], Awaitable[tuple[int, dict[str, Any]]]],
+    fhir_get: FhirGet,
+    max_pages: int = 10,
+    max_bytes: int = 5_000_000,
+    max_pdf_pages: int = 50,
+    parse_timeout: float = 10.0,
 ) -> tuple[dict[str, Any], list[str], dict[str, str]]:
-    """Fetch core + optional FHIR resources (paginated) for RAG indexing."""
     warnings: list[str] = []
     bundle: dict[str, Any] = {}
 
-    pt_status, pt_res = await fhir_get(f"{fhir_base}/Patient/{patient_id}")
+    pt_status, pt_res = await fhir_get(fhir_url(fhir_base, f"Patient/{patient_id}"))
     bundle["patient"] = pt_res if pt_status == 200 else {}
 
-    core_queries = {
-        "conditions": f"{fhir_base}/Condition?patient={patient_id}&_count=100",
-        "observations": f"{fhir_base}/Observation?patient={patient_id}&_count=100",
-        "medications": f"{fhir_base}/MedicationRequest?patient={patient_id}&_count=100",
+    core = {
+        "conditions": "Condition", "observations": "Observation", "medications": "MedicationRequest",
     }
-    for key, url in core_queries.items():
-        status, res_bundle = await fetch_paginated_bundle(url, fhir_get)
+    for key, rtype in core.items():
+        status, res_bundle, truncated = await fetch_paginated_bundle(
+            fhir_url(fhir_base, rtype, patient=patient_id, _count=100), fhir_get, max_pages
+        )
         bundle[key] = res_bundle if status == 200 else {"resourceType": "Bundle", "entry": []}
         if status != 200:
-            warnings.append(f"Core FHIR query '{key}' returned HTTP {status}.")
+            warnings.append(f"Core FHIR query '{rtype}' returned HTTP {status}; data may be missing.")
+        elif truncated:
+            warnings.append(f"{rtype}: results truncated at FHIR_MAX_PAGES={max_pages}; older records may be missing.")
 
     for key, rtype in OPTIONAL_RAG_RESOURCES:
         if not scope_allows_resource(active_scopes, rtype):
             bundle[key] = {"resourceType": "Bundle", "entry": []}
-            warnings.append(f"Optional scope 'user/{rtype}.read' not enabled in OPENEMR_SCOPES.")
+            warnings.append(f"Optional scope 'user/{rtype}.read' not enabled; {rtype} records are not indexed.")
             continue
-        status, res_bundle = await fetch_paginated_bundle(f"{fhir_base}/{rtype}?patient={patient_id}&_count=100", fhir_get)
+        status, res_bundle, truncated = await fetch_paginated_bundle(
+            fhir_url(fhir_base, rtype, patient=patient_id, _count=100), fhir_get, max_pages
+        )
         if status == 200:
             bundle[key] = res_bundle
+            if truncated:
+                warnings.append(f"{rtype}: results truncated at FHIR_MAX_PAGES={max_pages}; older records may be missing.")
         else:
             bundle[key] = {"resourceType": "Bundle", "entry": []}
             warnings.append(f"Optional FHIR query '{rtype}' returned HTTP {status}.")
 
     allow_binary = scope_allows_resource(active_scopes, "Binary")
-    attachments = await fetch_attachment_texts(bundle, fhir_base, fhir_get, allow_binary_fetch=allow_binary)
+    attachments, att_warnings = await fetch_attachment_texts(
+        bundle, fhir_base, fhir_get, allow_binary, max_bytes, max_pdf_pages, parse_timeout
+    )
+    warnings.extend(att_warnings)
     return bundle, warnings, attachments
 
 
 # --- Active Snapshot & Resource-Aware Chunker ---
 
 def build_active_snapshot(bundle: dict[str, Any]) -> str:
-    """Build a compact fixed chart header (~300-600 tokens) for active clinical context."""
     lines: list[str] = []
     patient = bundle.get("patient", {})
     if isinstance(patient, dict) and patient.get("resourceType") == "Patient":
-        card = format_patient_card(patient)
-        mrn_part = f", MRN={card['mrn']}" if card["mrn"] else ""
-        lines.append(
-            f"Patient: {card['name']} (id={card['id']}{mrn_part}, gender={card['gender']}, birthDate={card['birthDate']})"
-        )
+        lines.append(_patient_line(patient))
 
-    def _collect_lines(key: str, limit: int) -> list[str]:
+    def _collect(key: str, limit: int) -> list[str]:
         entries = (bundle.get(key) or {}).get("entry") or []
-        resources = [item.get("resource", {}) for item in entries if isinstance(item, dict)]
+        resources = [i.get("resource", {}) for i in entries if isinstance(i, dict)]
         resources.sort(key=extract_resource_date, reverse=True)
         return [format_fhir_entry_line(r) for r in resources[:limit] if isinstance(r, dict)]
 
-    allergy_lines = _collect_lines("allergies", 10)
-    if allergy_lines:
-        lines.append("Allergies:")
-        lines.extend(allergy_lines)
+    for title, key, limit in (
+        ("Allergies:", "allergies", 10),
+        ("Conditions (recent/active):", "conditions", 15),
+        ("Medications (recent/active):", "medications", 15),
+        ("Latest Observations/Vitals:", "observations", 10),
+    ):
+        got = _collect(key, limit)
+        if got:
+            lines.append(title)
+            lines.extend(got)
 
-    cond_lines = _collect_lines("conditions", 15)
-    if cond_lines:
-        lines.append("Conditions (recent/active):")
-        lines.extend(cond_lines)
+    clinical = len(lines) - (1 if lines and lines[0].startswith("Patient:") else 0)
+    if clinical <= 0:
+        lines.append("No clinical records found for this patient.")
+    return "\n".join(lines)
 
-    med_lines = _collect_lines("medications", 15)
-    if med_lines:
-        lines.append("Medications (recent/active):")
-        lines.extend(med_lines)
 
-    obs_lines = _collect_lines("observations", 10)
-    if obs_lines:
-        lines.append("Latest Observations/Vitals:")
-        lines.extend(obs_lines)
-
-    return "\n".join(lines) if lines else "No clinical records found for this patient."
+def summarize_fhir_data(data: dict[str, Any]) -> str:
+    return build_active_snapshot(data)
 
 
 def chunk_text(text: str, max_chars: int = 1200, overlap: int = 180) -> list[str]:
@@ -386,18 +466,12 @@ def chunk_text(text: str, max_chars: int = 1200, overlap: int = 180) -> list[str
         return []
     if len(cleaned) <= max_chars:
         return [cleaned]
-
     chunks: list[str] = []
-    start = 0
-    total = len(cleaned)
+    start, total = 0, len(cleaned)
     while start < total:
         end = min(start + max_chars, total)
         if end < total:
-            # Prefer splitting on newline or sentence boundary
-            split_at = max(
-                cleaned.rfind("\n", start + max_chars // 2, end),
-                cleaned.rfind(". ", start + max_chars // 2, end),
-            )
+            split_at = max(cleaned.rfind("\n", start + max_chars // 2, end), cleaned.rfind(". ", start + max_chars // 2, end))
             if split_at > start:
                 end = split_at + 1
         piece = cleaned[start:end].strip()
@@ -409,108 +483,67 @@ def chunk_text(text: str, max_chars: int = 1200, overlap: int = 180) -> list[str
     return chunks
 
 
-def _batch_structured_chunks(
-    resources: list[dict[str, Any]],
-    resource_type: str,
-    batch_size: int = 8,
-) -> list[ChunkRecord]:
+def _batch_structured_chunks(resources: list[dict[str, Any]], resource_type: str, batch_size: int = 8) -> list[ChunkRecord]:
+    """Whole resources only: a single FHIR resource is never split across chunks (SRS-MVP-DAT-005)."""
     if not resources:
         return []
     sorted_res = sorted(resources, key=extract_resource_date, reverse=True)
     records: list[ChunkRecord] = []
     for batch_idx in range(0, len(sorted_res), batch_size):
-        batch = sorted_res[batch_idx : batch_idx + batch_size]
+        batch = sorted_res[batch_idx: batch_idx + batch_size]
         lines = [format_fhir_entry_line(r) for r in batch]
         dates = [extract_resource_date(r) for r in batch if extract_resource_date(r)]
         date_range = dates[0] if dates else "undated"
-        first_id = str(batch[0].get("id") or f"batch-{batch_idx}")
+        ids = [str(r.get("id") or f"batch-{batch_idx}-{n}") for n, r in enumerate(batch)]
         title = f"{resource_type} records ({date_range})"
         body = "\n".join(lines)
-        records.append(
-            ChunkRecord(
-                chunk_id=f"{resource_type}:batch:{batch_idx}:{first_id}",
-                resource_type=resource_type,
-                resource_id=first_id,
-                effective_date=date_range,
-                title=title,
-                text=body,
-                content_hash=make_content_hash(title, body),
-            )
-        )
+        records.append(ChunkRecord(
+            chunk_id=f"{resource_type}:batch:{batch_idx}:{ids[0]}",
+            resource_type=resource_type, resource_id=ids[0], effective_date=date_range,
+            title=title, text=body, content_hash=make_content_hash(title, body), resource_ids=ids,
+        ))
     return records
 
 
-def build_patient_chunks(
-    bundle: dict[str, Any],
-    attachments: dict[str, str] | None = None,
-) -> list[ChunkRecord]:
-    """Convert normalized FHIR resources and extracted notes/PDFs into ChunkRecords."""
+def build_patient_chunks(bundle: dict[str, Any], attachments: dict[str, str] | None = None) -> list[ChunkRecord]:
     attachments = attachments or {}
     records: list[ChunkRecord] = []
 
-    for key, rtype in (
-        ("conditions", "Condition"),
-        ("medications", "MedicationRequest"),
-        ("observations", "Observation"),
-        ("allergies", "AllergyIntolerance"),
-        ("procedures", "Procedure"),
-    ):
+    for key, rtype in (("conditions", "Condition"), ("medications", "MedicationRequest"),
+                       ("observations", "Observation"), ("allergies", "AllergyIntolerance"),
+                       ("procedures", "Procedure")):
         entries = (bundle.get(key) or {}).get("entry") or []
-        resources = [item["resource"] for item in entries if isinstance(item, dict) and isinstance(item.get("resource"), dict)]
+        resources = [i["resource"] for i in entries if isinstance(i, dict) and isinstance(i.get("resource"), dict)]
         records.extend(_batch_structured_chunks(resources, rtype, batch_size=8))
 
-    # Encounters: include reasonCode / type / participant / period
-    enc_entries = (bundle.get("encounters") or {}).get("entry") or []
-    for idx, item in enumerate(enc_entries):
+    for idx, item in enumerate((bundle.get("encounters") or {}).get("entry") or []):
         res = (item or {}).get("resource") or {}
         if not isinstance(res, dict):
             continue
         rid = str(res.get("id") or f"enc-{idx}")
         r_date = extract_resource_date(res)
         reasons = [extract_code_display(rc) for rc in (res.get("reasonCode") or []) if isinstance(rc, dict)]
-        reason_str = f"; reasons: {', '.join(reasons)}" if reasons else ""
-        text = f"{format_fhir_entry_line(res)}{reason_str}"
+        text = f"{format_fhir_entry_line(res)}" + (f"; reasons: {', '.join(reasons)}" if reasons else "")
         title = f"Encounter ({r_date or 'undated'})"
-        records.append(
-            ChunkRecord(
-                chunk_id=f"Encounter:{rid}:0",
-                resource_type="Encounter",
-                resource_id=rid,
-                effective_date=r_date,
-                title=title,
-                text=text,
-                content_hash=make_content_hash(title, text),
-            )
-        )
+        records.append(ChunkRecord(f"Encounter:{rid}:0", "Encounter", rid, r_date, title, text,
+                                   make_content_hash(title, text), [rid]))
 
-    # DiagnosticReports & DocumentReferences (narrative + extracted attachment text)
     for key, rtype in (("diagnostic_reports", "DiagnosticReport"), ("documents", "DocumentReference")):
-        entries = (bundle.get(key) or {}).get("entry") or []
-        for idx, item in enumerate(entries):
+        for idx, item in enumerate((bundle.get(key) or {}).get("entry") or []):
             res = (item or {}).get("resource") or {}
             if not isinstance(res, dict):
                 continue
             rid = str(res.get("id") or f"{rtype.lower()}-{idx}")
             r_date = extract_resource_date(res)
             label = extract_code_display(res.get("code") or res.get("type"))
-            desc = str(res.get("description") or "").strip()
-            conclusion = str(res.get("conclusion") or "").strip()
-            att_text = attachments.get(f"{rtype}:{rid}", "")
-
-            parts = [p for p in (f"[{rtype}] {label}" + (f" ({r_date})" if r_date else ""), desc, conclusion, att_text) if p]
-            combined = "\n\n".join(parts)
-            for part_idx, chunk in enumerate(chunk_text(combined)):
+            parts = [p for p in (
+                f"[{rtype}] {label}" + (f" ({r_date})" if r_date else ""),
+                str(res.get("description") or "").strip(),
+                str(res.get("conclusion") or "").strip(),
+                attachments.get(f"{rtype}:{rid}", ""),
+            ) if p]
+            for part_idx, chunk in enumerate(chunk_text("\n\n".join(parts))):
                 title = f"{rtype}: {label}" + (f" ({r_date})" if r_date else "")
-                records.append(
-                    ChunkRecord(
-                        chunk_id=f"{rtype}:{rid}:{part_idx}",
-                        resource_type=rtype,
-                        resource_id=rid,
-                        effective_date=r_date,
-                        title=title,
-                        text=chunk,
-                        content_hash=make_content_hash(title, chunk),
-                    )
-                )
-
+                records.append(ChunkRecord(f"{rtype}:{rid}:{part_idx}", rtype, rid, r_date, title, chunk,
+                                           make_content_hash(title, chunk), [rid]))
     return records
