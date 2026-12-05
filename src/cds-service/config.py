@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import re
 import socket
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -148,8 +149,39 @@ class Settings:
         return self.access_class_map.get(role, "default")
 
 
+def read_dotenv(path: Path) -> dict[str, str]:
+    """Minimal .env reader (KEY=VALUE, quotes, full-line and ' #' inline comments).
+    No dependency on python-dotenv, so the SOUP list stays unchanged."""
+    out: dict[str, str] = {}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return out
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        key, _, val = line.partition("=")
+        key, val = key.strip(), val.strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            continue
+        if val[:1] in ("'", '"') and val.count(val[0]) >= 2:
+            val = val[1:val.index(val[0], 1)]
+        else:
+            val = re.split(r"\s+#", val, maxsplit=1)[0].strip()
+        out[key] = val
+    return out
+
+
 def load_settings(env: dict[str, str] | None = None) -> Settings:
-    env = dict(os.environ if env is None else env)
+    if env is None:
+        base = Path(__file__).resolve().parent
+        merged = read_dotenv(Path(os.environ.get("DOTENV_PATH", str(base / ".env"))))
+        merged.update(os.environ)          # real environment wins over the file
+        env = merged
+    env = dict(env)
     base_dir = Path(__file__).resolve().parent
     data_dir = Path(env.get("DATA_DIR", str(base_dir / "data")))
     app_env = env.get("APP_ENV", "prod").strip().lower()

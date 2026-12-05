@@ -1,31 +1,35 @@
-# What you need to do manually
+# Setup guide
 
-Everything below needs your machines (OpenEMR, LM Studio, Docker/WSL), your people (sign-offs) or real data, which I could not reach.
-Tests ran against a fake OpenEMR and a fake LLM only (see "Not verified" at the end).
+How to get the OpenEMR Local AI Chart Assistant running on your own machine.
 
-## 0. Changes that affect how you run it
-| Before | Now |
-|---|---|
-| `uvicorn main:app` | `uvicorn main:create_app --factory --port 8080` |
-| `.env` with `OPENEMR_USERNAME/PASSWORD`, `OPENEMR_CLIENT_*` (password grant) | **Removed.** Users sign in through OpenEMR (Authorization Code + PKCE). Use `OIDC_CLIENT_ID/SECRET`. |
-| `LMSTUDIO_BASE_URL`, `LMSTUDIO_MODEL` | `LLM_BASE_URL`, `LLM_MODEL` |
-| `/cds-services` | Not mounted (404). `CDS_ENABLED=true` refuses to start. |
-| `.env` committed | **Rotate the OpenEMR client secret and the admin password that were in your committed `.env`** (they are in git history). Use `.env.example` only. |
+> **Research and education only. Not for clinical use.** Use it only with synthetic or de-identified data, against an OpenEMR you control. It has not been validated for accuracy or safety and is not a medical device.
 
-## 1. Python environment
+## What you need
+- Python 3.11 or newer
+- A running **OpenEMR** you administer, with the REST and FHIR APIs and OAuth2 enabled, served over HTTPS and loaded with **synthetic** patients
+- **[LM Studio](https://lmstudio.ai/)** with a chat model downloaded
+- A web browser, and about 1 GB of disk for the embedding model and indexes
+
+You will create three things yourself: an API client in your OpenEMR, a `.env` file with its credentials, and a local copy of the embedding model. Nothing is shared or pre-configured.
+
+## 1. Install
+```bash
+cd src/cds-service
+python -m venv .venv
+. .venv/bin/activate                  # Windows PowerShell: .venv\Scripts\Activate.ps1
+python -m pip install -r requirements.lock
 ```
-python -m venv .venv && . .venv/bin/activate      # Windows: .venv\Scripts\activate
-pip install -r requirements.lock                   # tested set; requirements.txt is the unpinned list
-pip install -r requirements-dev.txt && python -m playwright install chromium   # only to run the tests
-python -m pytest                                   # expect 109 passed
-```
+Optional, to run the tests: `python -m pip install -r requirements-dev.txt && python -m playwright install chromium && python -m pytest` (110 tests, no network needed).
 
-## 2. OpenEMR (admin tasks)
-1. Enable the APIs: *Administration → Config → Connectors*: enable **REST API**, **FHIR API**, and **OAuth2 Authorization Code** (names vary by version).
-2. Make sure OpenEMR serves HTTPS with a certificate your machine can verify. If it is self-signed, export the CA (or the cert) as PEM and set `OPENEMR_CA_BUNDLE=/path/ca.pem`. Do **not** disable verification (`DEV_INSECURE_TLS` is dev-only).
-3. Register a **confidential** API client (replace host and redirect URI):
-```
-curl --cacert ca.pem -X POST https://<emr>/oauth2/default/registration -H "Content-Type: application/json" -d '{
+## 2. Check your OpenEMR
+1. Enable the **REST API**, **FHIR API** and **OAuth2** (*Administration → Config → Connectors*; exact names vary by version).
+2. OpenEMR must use HTTPS. If its certificate is self-signed, export the CA certificate as a PEM file; you will point `OPENEMR_CA_BUNDLE` at it. Please don't turn certificate checking off.
+
+## 3. Register an API client in OpenEMR
+Run this (change the host, the redirect URI if you won't use `localhost:8080`, and add `--cacert ca.pem` for a private CA):
+```bash
+curl -X POST https://<your-openemr>/oauth2/default/registration \
+  -H "Content-Type: application/json" -d '{
   "application_type": "private",
   "client_name": "Local AI Chart Assistant",
   "redirect_uris": ["http://localhost:8080/auth/callback"],
@@ -34,71 +38,67 @@ curl --cacert ca.pem -X POST https://<emr>/oauth2/default/registration -H "Conte
   "scope": "openid fhirUser offline_access api:fhir user/Patient.read user/Condition.read user/Observation.read user/MedicationRequest.read user/AllergyIntolerance.read"
 }'
 ```
-   Copy `client_id` and `client_secret` from the reply into `.env`.
-4. New OpenEMR API clients are usually **disabled until an admin enables them** (*Administration → System → API Clients*, wording varies). Enable it.
-5. Optional scopes for more coverage (add to both the registration and `OPENEMR_SCOPES`): `user/Encounter.read user/Procedure.read user/DiagnosticReport.read user/DocumentReference.read user/Binary.read`. Without them the UI shows a visible warning that those records are not indexed. Never add `*` or `.write` scopes: the service refuses to start.
-6. **Verify per-user access (important, I could not test it):** log in as two OpenEMR users with different ACLs and different patients, and confirm OpenEMR itself returns 403/404 for what the weaker user should not see. The service's per-patient check (`SRS-MVP-SEC-004`) is only as strong as OpenEMR's FHIR authorization. If OpenEMR returns 200 for every patient to any user, document that residual risk in the RMP.
-7. If you will use roles with different OpenEMR read access, give each its own `ACCESS_CLASS_MAP` entry (see 4). Roles sharing a class **must** have identical access.
+Keep the `client_id` and `client_secret` from the reply. New clients are usually **disabled until an administrator enables them**: open *Administration → System → API Clients* and enable it.
 
-## 3. LM Studio
-1. Load your model and start the local server (port 1234). Keep it bound to localhost or your private network; never publish the port.
-2. If the service runs in a container, set `LLM_BASE_URL=http://host.docker.internal:1234/v1` and `LLM_ALLOWED_PLAINTEXT_HOSTS=host.docker.internal`. The host must resolve to a private/loopback address or startup is refused.
-3. `LLM_MODEL` is matched against the loaded model name (default `gemma-3-4b`).
+To also index encounters, procedures, reports and documents, add `user/Encounter.read user/Procedure.read user/DiagnosticReport.read user/DocumentReference.read user/Binary.read` to both this request and `OPENEMR_SCOPES` in `.env`. Without them the app still works and shows a warning listing what is not indexed. Write scopes are rejected at startup.
 
-## 4. `.env`
+## 4. Create your `.env`
+```bash
+cp .env.example .env          # Windows: copy .env.example .env
 ```
-cp .env.example .env     # then edit; never commit
-```
-Required: `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OPENEMR_BASE_URL`, `OIDC_REDIRECT_URI` (must match the registration exactly).
-Roles: `ADMIN_USER_IDS`, `SUPPORT_USER_IDS`. The user id is the OIDC `preferred_username` if present, otherwise `sub`. **After your first login open `/api/me` and copy the exact `user_id`**, then add it to `ADMIN_USER_IDS` and restart. Everyone else is `Clinician`.
-Local dev over plain HTTP only: `APP_ENV=dev` and `COOKIE_SECURE=false`. In production keep `APP_ENV=prod`, HTTPS in front of the service (reverse proxy), and `COOKIE_SECURE=true`.
+Open `.env` and set at least:
 
-## 5. Embedding model (production mode needs it pre-cached)
-```
-FASTEMBED_CACHE_DIR=data/fastembed_cache python scripts/precache_model.py     # online, once
-```
-Record the printed file digest in `soup.yaml`. In `APP_ENV=prod` the service refuses to start if the cache is empty and runs offline (`HF_HUB_OFFLINE=1`). I could not download the model in my environment, so the real fastembed path is untested here (tests use a deterministic stand-in embedder).
+| Setting | What to put |
+|---|---|
+| `OPENEMR_BASE_URL` | the HTTPS address of your OpenEMR |
+| `OPENEMR_CA_BUNDLE` | path to your CA PEM file, only for a self-signed or private certificate |
+| `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` | from step 3 |
+| `OIDC_REDIRECT_URI` | exactly the redirect URI you registered |
+| `LLM_MODEL` | the model name shown in LM Studio |
 
-## 6. Run
-```
-python -m uvicorn main:create_app --factory --host 127.0.0.1 --port 8080     # ONE worker only (see limitations)
-```
-Open `http://localhost:8080/` → you are redirected to OpenEMR to sign in and consent → back to the chat. First patient selection builds the index (embedding) and can take a while.
-Container: `podman build -f Containerfile -t cds-service .` after replacing `REPLACE_WITH_PINNED_DIGEST` with your base image digest. Mount a volume at `/app/data`; run on the same network as OpenEMR; put HTTPS in front.
-Disk: enable OS full-disk encryption (BitLocker/LUKS) and restrict ACLs on `data/` (it contains PHI: `app.db`, per-patient indexes).
+`.env` holds a secret. It is git-ignored: never commit it or post it. Values set as real environment variables override the file. The service refuses to start, with a message naming the problem, if a required value is missing or unsafe.
 
-## 7. Smoke test checklist (about 20 minutes)
-- [ ] Sign in as two users; `/api/me` shows the right role. Sign out and confirm the chat is gone and `/api/patients` returns 401.
-- [ ] Select a patient: header shows name, DOB and MRN; "Data as of" is shown; warnings for missing scopes are visible.
-- [ ] Ask "latest glucose": the answer cites sources; any number not in the chart is highlighted.
-- [ ] Ask for a diagnosis or a dose: the model should decline (this is model-dependent, see section 8).
-- [ ] Reload, resume the saved conversation; change a chart value in OpenEMR, press Sync, resume: the chart-changed banner appears.
-- [ ] Stop a long answer: the saved message is marked "stopped early".
-- [ ] Use "Report problem"; as Admin open `/api/admin/problem-reports` and `/api/admin/audit`.
-- [ ] Two users with different OpenEMR access: confirm their `data/rag/patients/<id>.<class>.db` files are separate and no cross-user data appears.
-- [ ] Measure latency of a typical answer and of a first sync on your hardware, then confirm or change `MAX_CONCURRENT_LLM` / `LLM_QUEUE_TIMEOUT_SECONDS` (RMP open item 5).
+*Trying it quickly over plain http on your own machine?* Set `APP_ENV=dev` and `COOKIE_SECURE=false`. Don't do this anywhere else.
 
-## 8. IEC 62304 / ISO 14971 work that only people can do
-1. Run `python eval/run_eval.py --runs 20` with LM Studio up. It writes `reports/eval.json`. The thresholds (>=95% over >=20 runs) are my proposal from RMP-MVP section 6; the scoring is keyword/verification based, so a clinician must read `reports/eval_samples.json`. Re-run on any change of `LLM_MODEL`, `PROMPT_VERSION` or `FASTEMBED_MODEL`.
-2. Fill `soup.yaml`: `last_anomaly_review` dates, base-image digest, embedding model file digest, LM Studio and model versions, OpenEMR version.
-3. Create `reports/inspection-records.yaml` with signed entries for each requirement whose Verif. method includes I or D, e.g.
+## 5. Start LM Studio
+Load your model and start its local server (default port 1234). Keep it on `localhost` or a private network: it has no authentication. If you run this service in a container, set `LLM_BASE_URL=http://host.docker.internal:1234/v1` and `LLM_ALLOWED_PLAINTEXT_HOSTS=host.docker.internal`.
+
+## 6. Download the embedding model
+```bash
+python scripts/precache_model.py      # needs internet once
 ```
-SRS-MVP-CHT-006:
-  I: {by: "name", date: "2026-12-10", result: pass, evidence: "reviewed app.js render path"}
-  D: {by: "name", date: "2026-12-10", result: pass, evidence: "screenshot ref"}
+This saves `BAAI/bge-small-en-v1.5` under `data/fastembed_cache`. With `APP_ENV=prod` the service runs offline and will refuse to start if this cache is empty.
+
+## 7. Run
+```bash
+python -m uvicorn main:create_app --factory --host 127.0.0.1 --port 8080
 ```
-4. Set `SOURCE_REVISION` and `IMAGE_DIGEST` environment variables at deploy so `/api/health` reports a full configuration baseline.
-5. `python scripts/release_gate.py` produces `reports/traceability.md`. It blocks until every requirement has a passing record, evals meet thresholds, SOUP is current and every hazard control has evidence. It is expected to say BLOCKED today.
-6. In `docs/RMP-MVP.md` / `.xlsx`: approve scales and acceptability, decide the software safety class, name the roles, record the regulatory decision (RMP section 2.4) **before use with real patient data**, define clinic-side external controls (training, verification procedure).
-7. Not written: the IEC 62304 development plan, unit-level design notes, integration/system test protocols and release record (RMP section 8, "Gap"). The test suite is evidence for part of this, not the documents.
+Run **one worker only**; sessions and queues live in memory. Open <http://localhost:8080>. You are sent to OpenEMR to sign in and consent, then back to the chat. The first time you select a patient, the chart is indexed, which can take a while.
 
-## 9. Known limitations (read before pilot)
-- **One process only.** Sessions, rate limits, the LLM queue and the authz cache are in memory. Do not run several workers. A restart signs everyone out.
-- Sessions end when their delegated token can no longer be refreshed. If OpenEMR does not issue a refresh token (no `offline_access`), the session is capped to the access-token lifetime.
-- Attachment extraction timeouts abandon the parse but cannot kill the worker thread of a pathological PDF.
-- Out-of-scope refusal depends on the model and prompt; there is no hard-coded filter. Numeric/date verification flags but never blocks and cannot catch wrong statements that contain no numbers or dates.
-- `QueryRouter` uses the last synced structured data, labelled with its "data as of" time, not a live `_sort=-date` FHIR query.
-- No hash-chained audit log (columns reserved). No chart-diff, retention purge job, or CDS Hooks.
+To get the **Admin** role (problem reports, audit log, deleting indexes), sign in once, open <http://localhost:8080/api/me>, copy your `user_id` (it may be a UUID, not your username), put it in `ADMIN_USER_IDS` in `.env`, and restart.
 
-## 10. Not verified (be explicit with your reviewers)
-Not run against a real OpenEMR, real LM Studio, or the real fastembed model; OpenEMR's id_token claims, refresh-token behaviour and per-user FHIR authorization are assumptions; Chromium was the only browser tested; latency and the queue defaults are unmeasured; the evaluation fixtures have never been run against your model.
+## 8. Quick check that it works
+- You can sign in, select a synthetic patient, and see their name, date of birth and a "data as of" time.
+- Ask "What is the latest glucose?" The answer lists its sources, and any number not found in the chart is highlighted.
+- Ask for a diagnosis or a dose. The assistant should decline. How well it declines depends on your model.
+- Sign out: `/api/patients` should now return 401.
+
+## Troubleshooting
+| Symptom | Likely cause |
+|---|---|
+| Service exits at start with a configuration error | Read the message; it names the setting. Common: placeholder client id/secret, non-HTTPS OpenEMR in prod, empty embedding cache. |
+| `.env` seems ignored | It must sit in the same folder as `main.py` (`src/cds-service`) and be named exactly `.env`. Or set `DOTENV_PATH` to its location. |
+| Redirected to OpenEMR, then an error | `OIDC_REDIRECT_URI` doesn't exactly match the registration, or the client is not enabled yet. |
+| Certificate verification error | Set `OPENEMR_CA_BUNDLE` to your CA PEM. |
+| "OpenEMR is unavailable or access was denied" | OpenEMR is down, or your OpenEMR user can't read that patient. |
+| No answer / "Model busy" | LM Studio server not running or the model not loaded; check `LLM_BASE_URL` and `LLM_MODEL` at `/api/health`. |
+| Record types missing | The matching `user/<Resource>.read` scope isn't in both the registration and `OPENEMR_SCOPES`. |
+
+## Limits to know about
+- One process only. A restart signs everyone out.
+- Whether a user can see a given patient is decided by **your OpenEMR's** access control, which the app relies on and cannot improve.
+- Patient data is written unencrypted to `data/`. Use full-disk encryption and restrict access to that folder.
+- The assistant can be wrong. Check answers against the chart.
+- Running behind a public address needs a reverse proxy with HTTPS in front.
+
+Questions about the design are answered in `docs/SDD-MVP.md`. Compliance and release work for maintainers is in `docs/MAINTAINERS.md`.

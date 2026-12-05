@@ -274,3 +274,24 @@ async def test_error_payloads_do_not_leak_upstream(env):
     assert r.status_code == 503 and "UPSTREAM-SECRET-TRACE" not in r.text
     r = await c.post("/api/chat", json={"message": ""})
     assert r.status_code == 422 and "input" not in r.text
+
+
+def test_dotenv_file_is_read_and_environment_wins(tmp_path, monkeypatch):
+    import config
+    f = tmp_path / ".env"
+    f.write_text(
+        "# comment\nAPP_ENV=dev   # inline comment\nOIDC_CLIENT_ID='abc 123'\n"
+        "export LLM_MODEL=\"m1\"\nOPENEMR_BASE_URL=https://emr.example#frag\nBAD LINE\n",
+        encoding="utf-8")
+    parsed = config.read_dotenv(f)
+    assert parsed["APP_ENV"] == "dev"
+    assert parsed["OIDC_CLIENT_ID"] == "abc 123"
+    assert parsed["LLM_MODEL"] == "m1"
+    assert parsed["OPENEMR_BASE_URL"] == "https://emr.example#frag"   # '#' without leading space is data
+    assert "BAD LINE" not in parsed
+    monkeypatch.setenv("DOTENV_PATH", str(f))
+    monkeypatch.setenv("LLM_MODEL", "from-env")
+    monkeypatch.delenv("APP_ENV", raising=False)
+    s = config.load_settings()
+    assert s.app_env == "dev" and s.llm_model == "from-env"
+    assert config.read_dotenv(tmp_path / "missing") == {}
