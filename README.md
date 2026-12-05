@@ -1,153 +1,192 @@
-# OpenEMR Local AI Assistant
+# OpenEMR Local AI Chart Assistant
 
-A local-first chat and clinical decision-support (CDS) assistant for [OpenEMR](https://www.open-emr.org/). It reads a patient's chart through OpenEMR's FHIR R4 API, indexes it with hybrid retrieval, and answers questions with a locally hosted LLM. All inference runs on your machine, so no patient data is sent to a cloud model.
+A local-first, **read-only** chart assistant for [OpenEMR](https://www.open-emr.org/). A clinician signs in through OpenEMR, selects a patient, and asks questions about that patient's chart. The service reads the chart through OpenEMR's FHIR R4 API **with the signed-in user's own token**, indexes it with hybrid retrieval, and answers with a locally hosted LLM. Inference runs on your machine, so no patient data is sent to a cloud model.
 
-> **Research prototype. Not for clinical use.** It has not been validated for accuracy or safety, it can produce wrong or incomplete answers, and it is not a medical device. Use it only with synthetic or de-identified data. See [Limitations](#limitations-and-security-notes).
+> **Research and education only. Not for clinical use.** This is not a medical device and has not been validated for accuracy or safety. The model can miss or misstate chart facts. Use it only with synthetic or de-identified data. The regulatory status of the intended use is **undetermined** (see [`docs/RMP-MVP.md`](docs/minimal-feature/RMP-MVP.md) §2.4). Much of the code is generated using LLM. The software is provided as is, without warranty.
 
-## Features
+> **Not yet tested against real systems.** The 109 automated tests run against a fake OpenEMR, a fake LLM and a stand-in embedder. OpenEMR's real OIDC claims, refresh-token behaviour, per-user FHIR access control, the real embedding model and LM Studio have not been exercised end to end. See [`SETUP-MANUAL.md`](docs/SETUP-MANUAL.md) §10.
 
-- **Chart-grounded chat.** Streaming answers from a local model (via [LM Studio](https://lmstudio.ai/)), constrained by the prompt to the patient's records. The model is told to cite values, units, dates and sources, and to say when something is not in the chart.
-- **Per-patient hybrid RAG.** Each patient gets an isolated SQLite database. Retrieval combines dense embeddings (`BAAI/bge-small-en-v1.5` through [fastembed](https://github.com/qdrant/fastembed), running on CPU) with SQLite FTS5/BM25 keyword search, merged with Reciprocal Rank Fusion.
-- **Incremental sync.** Chart content is split into chunks and hashed. A re-sync embeds only new or changed chunks and removes ones that no longer exist.
-- **Broad FHIR coverage.** Conditions, observations, medications, allergies, encounters, procedures, diagnostic reports and document references. Pagination is followed, and PDF, HTML and text attachments are decoded to searchable text.
-- **Source transparency.** The UI shows which chart chunks were retrieved for each answer.
-- **CDS Hooks service.** `GET /cds-services` and `POST /cds-services/ai-patient-brief` implement a `patient-view` hook that returns a card (`info`, `warning` or `critical`) whose structure is enforced with a JSON schema (Pydantic).
-- **Single-page web UI.** Patient search, chart summary, RAG status and sync controls, and streaming chat.
-- **Windows helper scripts** to run OpenEMR in containers, back it up and restore it, and launch the whole stack.
+## What it does
+
+The MVP retrieves, summarizes and cites what is recorded in the selected patient's chart. It does **not** diagnose, recommend treatment or dosing, assess interactions or care gaps, triage, raise alerts, or write to the chart.
+
+- **Per-user sign-in.** OIDC Authorization Code + PKCE against OpenEMR. Server-side sessions with idle and absolute timeouts, CSRF protection and role-based access (Clinician, Support, Admin). The old shared service account and password grant are gone.
+- **Per-patient authorization.** Before any patient data is read, the service checks `Patient/{id}` with the user's own token. Denials and failures close the request (403/404/503).
+- **Chart-grounded chat.** Streaming answers from a local model via [LM Studio](https://lmstudio.ai/). The prompt limits scope, says how to state that something is not in the chart, and treats chart text as untrusted data.
+- **Per-patient hybrid RAG, partitioned by access class.** SQLite with FTS5/BM25 plus dense embeddings (`BAAI/bge-small-en-v1.5` via [fastembed](https://github.com/qdrant/fastembed)), fused with Reciprocal Rank Fusion. Users with different OpenEMR rights never share an index.
+- **Stale-while-revalidate sync.** A stale index answers immediately and refreshes in the background. Chunks are hashed so a re-sync only embeds what changed.
+- **Broad FHIR coverage.** Conditions, observations, medications (core scopes) plus allergies, encounters, procedures, diagnostic reports and document references when the scopes allow. Entered-in-error records are filtered out. Missing scopes, truncated pagination and skipped attachments appear as visible warnings.
+- **Show-your-basis UI.** Every answer lists its sources, abnormal findings (from interpretation codes and reference ranges), the "data as of" time, and an AI-generated badge. Numbers and dates in an answer that do not appear in the retrieved context are highlighted. They are flagged, never blocked or altered.
+- **Saved conversations.** Resume a previous conversation, with provenance (model, prompt version, snapshot) stored per answer. A banner appears when the chart changed since the conversation was saved.
+- **Audit and problem reports.** Allow-listed audit events and a problem-report control. Admins can review both.
+- **Hardened by default.** Fail-fast startup validation, CA-verified TLS, strict CSP with no inline script or style, JSON logs with correlation IDs and no PHI.
+- **CDS Hooks removed.** The `/cds-services` routes are not mounted, and the service refuses to start with `CDS_ENABLED=true`. See the PRD for the reasoning.
 
 ## Architecture
 
 ```
-                 +---------------------------+
-   Browser  ---> |  FastAPI service (:8000)  |
-  (static UI)    |  main.py                  |
-                 +------+-------------+------+
-                        |             |
-            OAuth2 +    |             |  OpenAI-compatible API
-            FHIR R4     |             |
-                        v             v
-                 +-----------+   +-------------+
-                 |  OpenEMR  |   |  LM Studio  |
-                 |  (:8443)  |   |  (:1234)    |
-                 +-----------+   +-------------+
+ Browser (static UI) --HTTPS--> reverse proxy (operator-provided TLS)
+                                      |
+                                      v
+                       FastAPI service, ONE process  (:8080)
+                       create_app factory in main.py
+                          |                      |
+          OIDC + FHIR R4  |                      |  OpenAI-compatible API
+          user token only |                      |
+                          v                      v
+                   +-----------+          +-------------+
+                   |  OpenEMR  |          |  LM Studio  |
+                   |  (:8443)  |          |  (:1234)    |
+                   +-----------+          +-------------+
 
-   fhir_ingest.py : FHIR fetch, normalize, chunk, attachment text extraction
-   rag_store.py   : per-patient SQLite (chunks + FTS5 + embeddings), hybrid search
+   config.py        settings and fail-fast validation
+   auth.py          OIDC client, sessions, CSRF, rate limiter
+   openemr.py       FHIR client using the user's token
+   fhir_ingest.py   fetch, filter, chunk, attachments, snapshot
+   rag_store.py     per-patient, per-access-class SQLite index
+   sync_service.py  fetch-and-index orchestration, staleness
+   pipeline.py      LLM queue, router, findings, prompt, verification
+   app_store.py     conversations, messages, audit, problem reports
 ```
 
 Chat request flow:
 
-1. The UI posts the conversation and the selected patient ID to `/api/chat`.
-2. If the patient is not indexed yet, the service pulls the full chart from OpenEMR and builds the index.
-3. The latest user question runs a hybrid search (dense plus BM25, fused with RRF) over that patient's chunks.
-4. The service builds a system prompt from an active-chart snapshot plus the top-k retrieved chunks.
-5. The model's reply streams back to the browser over server-sent events, along with the retrieved sources.
+1. The UI posts the question, patient ID and optional conversation ID to `/api/chat`.
+2. The service authenticates the session, checks CSRF and rate limits, then authorizes the patient with the user's token.
+3. It loads or creates the conversation and windows the history.
+4. If the index is empty or hard-stale it syncs first; if stale it answers and refreshes in the background.
+5. A hybrid search, the query router and the findings provider build the context. The prompt wraps chart text in delimiters.
+6. The request waits its turn in a bounded LLM queue, and the answer streams back over server-sent events: `conversation`, `status`, `sources`, `findings`, `delta`, `verification`, `done`.
+7. The exchange is saved atomically with provenance, and the action is audited.
+
+For the full design, see [`docs/minimal-feature/SDD-MVP.md`](src/cds-service/docs/SDD-MVP.md).
 
 ## Repository layout
 
 ```
 src/cds-service/
-  main.py          FastAPI app: OAuth2 token cache, FHIR client, chat and CDS endpoints
-  fhir_ingest.py   FHIR parsing, chunking, pagination, attachment decoding
-  rag_store.py     Per-patient SQLite store, embeddings, hybrid retrieval
-  static/index.html  Single-page chat UI
-scripts/
-  start-ai-chat.ps1       Start LM Studio's server, load a model, run the FastAPI service
-  start-openemr-wslc.ps1  Start the OpenEMR and MariaDB containers
-  backup-openemr-wslc.ps1 / restore-openemr-wslc.ps1  Back up and restore OpenEMR data
+  main.py, config.py, auth.py, openemr.py, fhir_ingest.py, rag_store.py,
+  sync_service.py, pipeline.py, app_store.py, obs.py     service code
+  static/                 single-page UI (index.html, styles.css, app.js)
+  tests/                  109 automated tests, fakes, trace.yaml (requirements to tests)
+  eval/                   model-behaviour fixtures and runner (needs a live LLM)
+  scripts/                precache_model.py, release_gate.py
+  
+  soup.yaml               software-of-unknown-provenance register
+  requirements.lock       pinned dependencies (requirements.txt is the unpinned list)
+  Containerfile, .env.example
+  README.md, SETUP-MANUAL.md
+scripts/                  Windows helper scripts for the OpenEMR containers and the LM Studio stack
+docs/                     PRD-MVP, SRS-MVP, RMP-MVP (.md and .xlsx), SDD-MVP, README, SETUP-MANUAL
 ```
+
+The PowerShell scripts under `scripts/` predate the MVP. If you use `start-ai-chat.ps1`, update it for the new start command and variable names below.
 
 ## Requirements
 
-- Python 3.11 or newer (the code uses modern type syntax)
+- Python 3.11 or newer
 - [LM Studio](https://lmstudio.ai/) with a chat model downloaded
-- A running OpenEMR instance with the FHIR REST API and OAuth2 enabled, loaded with **synthetic** data
-- Python packages: `fastapi`, `uvicorn`, `httpx`, `openai`, `pydantic`, `python-dotenv`, `pypdf`, `fastembed`, `numpy`
-- Windows with PowerShell, only if you use the helper scripts. The service itself is plain Python and runs anywhere.
+- OpenEMR with the REST and FHIR APIs and OAuth2 enabled, loaded with **synthetic** data and served over HTTPS (a private CA is supported)
+- Python packages from `requirements.lock`
+- Chromium via Playwright, only if you run the browser test
+- Windows with PowerShell, only if you use the helper scripts. The service itself is plain Python.
 
 ## Setup
 
-### 1. Install
-
-```bash
-cd src
-python -m venv .venv
-# Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
-pip install fastapi uvicorn httpx openai pydantic python-dotenv pypdf fastembed numpy
-```
-
-The embedding model downloads on first use and is cached under `src/cds-service/data/fastembed_cache`.
-
-### 2. Register an OpenEMR API client
-
-In OpenEMR, enable the REST/FHIR API and register an OAuth2 client with the scopes listed under `OPENEMR_SCOPES` below. The service authenticates with OAuth2's password grant using a service account, so enable that grant in OpenEMR's connector settings. Check OpenEMR's [API documentation](https://github.com/openemr/openemr/blob/master/API_README.md) for the steps in your version.
-
-### 3. Configure
-
-Create `src/cds-service/.env`. **Never commit this file.**
-
-```ini
-OPENEMR_BASE_URL=https://localhost:8443
-OPENEMR_CLIENT_ID=<your client id>
-OPENEMR_CLIENT_SECRET=<your client secret>
-OPENEMR_USERNAME=<service account username>
-OPENEMR_PASSWORD=<service account password>
-LMSTUDIO_BASE_URL=http://localhost:1234/v1
-LMSTUDIO_MODEL=<model id as shown in LM Studio>
-
-# Optional
-# OPENEMR_SCOPES=openid fhirUser api:fhir user/Patient.read user/Condition.read user/Observation.read user/MedicationRequest.read
-# RAG_DATA_DIR=<where per-patient SQLite files are stored>
-# FASTEMBED_MODEL=BAAI/bge-small-en-v1.5
-```
-
-The default scopes cover patient, condition, observation and medication reads. Ingesting allergies, encounters, procedures, reports and documents requires the matching `user/<Resource>.read` scopes. The service skips optional resource types that your scopes don't allow and reports them as warnings.
-
-### 4. Run
-
-Start LM Studio's local server with a model loaded, then:
+The checklist in [`SETUP-MANUAL.md`](docs/SETUP-MANUAL.md) is authoritative. In short:
 
 ```bash
 cd src/cds-service
-uvicorn main:app --host 127.0.0.1 --port 8000
+python -m venv .venv && . .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -r requirements.lock
+cp .env.example .env                                 # then edit; never commit .env
 ```
 
-Open <http://127.0.0.1:8000>. On Windows, `scripts/start-ai-chat.ps1` starts the LM Studio server, loads a model, and launches the service in one step.
+1. **Register a confidential API client in OpenEMR** (Authorization Code, read-only scopes) and enable it in the admin UI. The registration request is in the manual.
+2. **Fill in `.env`.** Required: `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OPENEMR_BASE_URL`, `OIDC_REDIRECT_URI` (must match the registration exactly). For a private CA set `OPENEMR_CA_BUNDLE`; do not disable TLS checks.
+3. **Start LM Studio's server** with a model loaded. Set `LLM_BASE_URL` and `LLM_MODEL`.
+4. **Pre-cache the embedding model** (needed for `APP_ENV=prod`, which runs offline):
+   ```bash
+   python scripts/precache_model.py
+   ```
+5. **Run** with a single worker:
+   ```bash
+   python -m uvicorn main:create_app --factory --host 127.0.0.1 --port 8080
+   ```
+6. Open <http://localhost:8080>, sign in through OpenEMR, and select a patient. After your first login, read your `user_id` from `/api/me` and put it in `ADMIN_USER_IDS` if you need the Admin role.
+
+For plain-HTTP local development only, use `APP_ENV=dev` and `COOKIE_SECURE=false`.
+
+### Upgrading from the earlier prototype
+
+| Before | Now |
+|---|---|
+| `uvicorn main:app` | `uvicorn main:create_app --factory` |
+| `OPENEMR_USERNAME` / `OPENEMR_PASSWORD` / `OPENEMR_CLIENT_*` (password grant) | removed; use `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` |
+| `LMSTUDIO_BASE_URL` / `LMSTUDIO_MODEL` | `LLM_BASE_URL` / `LLM_MODEL` |
+| `/cds-services` | not mounted |
+| default port 8000 | default port 8080 in `.env.example` |
 
 ## API overview
 
-| Method | Path | Purpose |
-|---|---|---|
-| GET | `/` | Chat UI |
-| GET | `/api/health` | Connectivity check for OpenEMR and LM Studio |
-| GET | `/api/patients?q=` | Search patients by name |
-| GET | `/api/patients/{id}/summary` | Live chart summary and RAG index status |
-| POST | `/api/patients/{id}/sync` | Build or refresh the patient's retrieval index |
-| GET / DELETE | `/api/patients/{id}/rag` | Index status / delete the patient's index |
-| POST | `/api/chat` | Streaming chat (server-sent events) |
-| GET | `/cds-services` | CDS Hooks discovery |
-| POST | `/cds-services/ai-patient-brief` | CDS Hooks `patient-view` card |
+| Method | Path | Role | Purpose |
+|---|---|---|---|
+| GET | `/health/live` | public | Liveness |
+| GET | `/auth/login`, `/auth/callback` | public | OIDC sign-in |
+| POST | `/auth/logout` | session | Sign out |
+| GET | `/` | session | Chat UI (redirects to login without a session) |
+| GET | `/api/me` | session | User id, role, CSRF token |
+| GET | `/api/health` | session | OpenEMR, LLM and store checks, plus the configuration baseline |
+| GET | `/api/patients?q=` | session | Search patients |
+| GET | `/api/patients/{id}/summary` | session + patient authz | Chart summary |
+| GET / POST | `/api/patients/{id}/rag`, `/sync` | session + patient authz | Index status / refresh |
+| DELETE | `/api/patients/{id}/rag` | Admin | Delete the patient's indexes |
+| GET | `/api/patients/{id}/conversations` | session + patient authz | Your saved conversations |
+| GET | `/api/conversations/{id}`, `/export` | owner | Resume / export |
+| DELETE | `/api/conversations/{id}` | Admin | Delete a conversation |
+| POST | `/api/messages/{id}/report` | owner | Report a problem with an answer |
+| GET | `/api/admin/problem-reports`, `/api/admin/audit` | Admin | Review |
+| POST | `/api/chat` | session + patient authz | Streaming chat (server-sent events) |
+
+Write requests need the `X-CSRF-Token` header.
+
+## Testing and release gating
+
+```bash
+pip install -r requirements-dev.txt && python -m playwright install chromium
+python -m pytest                       # 109 tests, no network needed
+python eval/run_eval.py --runs 20      # needs LM Studio; writes reports/eval.json
+python scripts/release_gate.py         # writes reports/traceability.md
+```
+
+`tests/trace.yaml` maps requirements to tests. `release_gate.py` is **expected to report BLOCKED** until a person supplies signed inspection records, the evaluation results, completed SOUP reviews and the remaining risk-file approvals. The evaluation scoring is heuristic, so a clinician must read the sample outputs. Re-run it whenever the model, prompt version or embedding model changes.
+
+## Documentation
+
+All documents in `docs/` are **unreviewed, unsigned drafts**. They illustrate an IEC 62304 / ISO 14971 approach and are not a claim of compliance.
+
+| Document | Content |
+|---|---|
+| `PRD-MVP.md` | Product requirements, scope and intended use |
+| `SRS-MVP.md` | Software requirements |
+| `SDD-MVP.md` | Software design |
+| `RMP-MVP.md` / `.xlsx` | Risk management plan, hazards, controls and open decisions |
 
 ## Limitations and security notes
 
-This project is a local demo. Before using it with anything beyond synthetic data, be aware of these gaps:
+- **Single process only.** Sessions, rate limits, the LLM queue and the authorization cache are in memory. Do not run several workers. A restart signs everyone out.
+- **Access control depends on OpenEMR.** The per-patient check is only as strong as OpenEMR's FHIR authorization. Verify it with two users of different access. Roles that share an access class must have identical read access.
+- **The model is not trusted.** Staying in scope depends on the prompt and the model, not on a hard filter. Verification covers numbers and dates only and cannot catch a wrong statement that contains neither.
+- **Router data is as of the last sync.** It is not a live query.
+- **Patient data is stored unencrypted by the app** in `data/app.db` and the per-patient indexes. Use full-disk encryption and restrict access to `data/`.
+- **The audit log is not tamper-evident.** The hash columns are reserved but unused.
+- **Attachment parsing timeouts** abandon the parse but cannot kill a stuck thread.
+- **Latency and the queue defaults are unmeasured.**
+- **Only Chromium** is covered by the browser test.
+- **Not yet written:** the IEC 62304 development plan, unit-level design notes, integration and system test protocols, and the release record.
 
-- **No authentication or authorization on the API.** Anyone who can reach the port can query patient data through the service account. Bind to `127.0.0.1`, and add real authentication before any wider use.
-- **One shared service account.** OpenEMR access is not scoped per user.
-- **CORS allows all origins.**
-- **TLS verification is disabled** for the OpenEMR connection, to accept a self-signed local certificate. Use a trusted certificate for anything non-local.
-- **Patient data is stored in plaintext** in local SQLite files under the RAG data directory.
-- **Default container credentials** in the helper scripts (such as the database root password) are for local demos only. Change them.
-- **No clinical validation.** Answers depend on a small local model and on what was retrieved. The model can miss or misstate chart facts, and the CDS card is a demonstration, not a validated rule set.
-- **Testing so far is manual**, using a handful of queries against synthetic data. There is no automated test or evaluation suite yet.
-
-## Possible next steps
-
-- Add authentication, per-user authorization and audit logging
-- Build an evaluation set of questions with expected answers, and measure retrieval and answer accuracy
-- Add automated tests and a `requirements.txt` or `pyproject.toml`
-- Add citation checking, to verify that cited values appear in the retrieved chunks
+To report a vulnerability, see `SECURITY.md` once it is added. Do not open a public issue containing patient data or credentials.
 
 ## License and third-party software
 
-Add your own license for this code (for example MIT or Apache-2.0). OpenEMR is a separate project under the GPL; this repository contains none of its code and only communicates with it through its public API. Models you load in LM Studio and the embedding model each carry their own licenses.
+Add your own license for this code (Apache-2.0 or MIT are common choices). OpenEMR is a separate project under the GPL; this repository contains none of its code and only communicates with it through its public API. The LLM you load in LM Studio and the embedding model each carry their own licenses, and no model weights are included. Dependency licenses and versions are tracked in `src/cds-service/soup.yaml`. This project is not affiliated with or endorsed by OpenEMR.
