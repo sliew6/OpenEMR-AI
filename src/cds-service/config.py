@@ -117,6 +117,7 @@ class Settings:
     max_pdf_pages: int = 50
     attachment_parse_timeout_sec: int = 10
     problem_comment_max_chars: int = 500
+    show_optional_scope_warnings: bool = True
 
     cds_enabled: bool = False
 
@@ -226,6 +227,7 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         max_pdf_pages=_int(env, "MAX_PDF_PAGES", 50),
         attachment_parse_timeout_sec=_int(env, "ATTACHMENT_PARSE_TIMEOUT_SEC", 10),
         problem_comment_max_chars=_int(env, "PROBLEM_COMMENT_MAX_CHARS", 500),
+        show_optional_scope_warnings=_bool(env, "SHOW_OPTIONAL_SCOPE_WARNINGS", True),
         cds_enabled=_bool(env, "CDS_ENABLED", False),
     )
     return s
@@ -259,6 +261,11 @@ def validate_settings(s: Settings, resolver=_resolves_private_or_loopback) -> li
 
     if s.oidc_client_id.lower() in PLACEHOLDER_VALUES or s.oidc_client_secret.lower() in PLACEHOLDER_VALUES:
         errors.append("OIDC_CLIENT_ID and OIDC_CLIENT_SECRET must be set to real values (no placeholders)")
+
+    for name, val in (("OIDC_CLIENT_ID", s.oidc_client_id), ("OIDC_CLIENT_SECRET", s.oidc_client_secret)):
+        if val and re.search(r"""["',\s]""", val):
+            errors.append(f"{name} contains a quote, comma or space; paste the bare value from the registration "
+                          "reply with nothing around it")
 
     for scope in s.openemr_scopes.split():
         if scope in FORBIDDEN_SCOPES or scope.endswith(".write") or scope.endswith(".*"):

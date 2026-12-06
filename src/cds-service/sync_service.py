@@ -61,6 +61,10 @@ class SyncService:
                 fhir_get=self.client.getter_for(session, http), max_pages=self.s.fhir_max_pages,
                 max_bytes=self.s.max_attachment_bytes, max_pdf_pages=self.s.max_pdf_pages,
                 parse_timeout=self.s.attachment_parse_timeout_sec)
+        if not self.s.show_optional_scope_warnings:
+            # Operator choice (SHOW_OPTIONAL_SCOPE_WARNINGS=false): hide only "optional scope not enabled" notes.
+            # Truncation, query-error and attachment warnings are always kept.
+            warnings = [w for w in warnings if not w.startswith("Optional scope '")]
         patient_res = bundle.get("patient", {})
         if not isinstance(patient_res, dict) or patient_res.get("resourceType") != "Patient":
             raise PatientNotFound(patient_id)

@@ -54,7 +54,7 @@ Create a file named `register.json` in the folder you are working in (`src/cds-s
   "redirect_uris": ["http://localhost:8080/auth/callback"],
   "post_logout_redirect_uris": ["http://localhost:8080/"],
   "token_endpoint_auth_method": "client_secret_post",
-  "scope": "openid fhirUser offline_access api:fhir user/Patient.read user/Condition.read user/Observation.read user/MedicationRequest.read user/AllergyIntolerance.read"
+  "scope": "openid fhirUser offline_access api:fhir user/Patient.read user/Condition.read user/Observation.read user/MedicationRequest.read user/AllergyIntolerance.read user/Encounter.read user/Procedure.read user/DiagnosticReport.read user/DocumentReference.read user/Binary.read"
 }
 '@ | Set-Content -Encoding utf8 register.json
 ```
