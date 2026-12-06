@@ -25,7 +25,7 @@ const el = {
   chartSummaryBox: $("chartSummaryBox"), activePatientBanner: $("activePatientBanner"),
   includeChartToggle: $("includeChartToggle"), useRagToggle: $("useRagToggle"), tempSelect: $("tempSelect"),
   newChatBtn: $("newChatBtn"), chatScroll: $("chatScroll"), emptyState: $("emptyState"),
-  chartChangedBanner: $("chartChangedBanner"), omittedBanner: $("omittedBanner"), queueNote: $("queueNote"),
+  chartChangedBanner: $("chartChangedBanner"), omittedBanner: $("omittedBanner"), resumeBanner: $("resumeBanner"), queueNote: $("queueNote"),
   errorBanner: $("errorBanner"), chatForm: $("chatForm"), chatInput: $("chatInput"), sendBtn: $("sendBtn"),
   stopBtn: $("stopBtn"),
 };
@@ -198,12 +198,29 @@ function renderPatientHeader() {
   el.activePatientBanner.append(strong, ` ${p.name} `, muted);
 }
 
+function setResumeNote(text) {
+  el.resumeBanner.textContent = text || "";
+  show(el.resumeBanner, Boolean(text));
+}
+
+// New chat happens only on an explicit user action (New chat / New conversation buttons).
 function resetThread() {
   state.messages = []; state.conversationId = null; state.chartChanged = false; state.omitted = 0;
+  setResumeNote("");
   renderMessages();
 }
 
-async function selectPatient(patientId) {
+function startNewChat() {
+  if (state.streaming && state.abortController) state.abortController.abort();
+  showError("");
+  resetThread();
+  for (const b of el.convList.querySelectorAll(".conv-item")) b.classList.remove("active");
+}
+
+async function selectPatient(patientId, opts = {}) {
+  // keepThread: same patient refreshed; stay in the current conversation (or the unsaved new chat) instead of auto-resuming.
+  const keepCid = opts.keepThread && state.selectedPatient && state.selectedPatient.id === patientId ? state.conversationId : null;
+  const keepNew = Boolean(opts.keepThread && state.selectedPatient && state.selectedPatient.id === patientId && !state.conversationId);
   const token = ++state.patientToken;
   showError("");
   if (state.streaming && state.abortController) state.abortController.abort();
@@ -223,7 +240,10 @@ async function selectPatient(patientId) {
     for (const b of [el.syncRagBtn, el.refreshChartBtn, el.clearPatientBtn]) b.disabled = false;
     for (const item of el.patientList.querySelectorAll(".patient-item")) item.classList.toggle("active", item.dataset.patientId === data.patient.id);
     el.sidebar.classList.remove("open");
-    await loadConversations();
+    const convs = await loadConversations();
+    if (token !== state.patientToken || keepNew) return;
+    if (keepCid) await resumeConversation(keepCid);
+    else if (convs && convs.length) await resumeConversation(convs[0].conversation_id, { auto: true });   // most recent first
   } catch (err) {
     if (token !== state.patientToken) return;
     showError(err.message);
@@ -264,14 +284,14 @@ async function syncSelectedPatient() {
 // ───────── conversations (resume with prior context) ─────────
 
 async function loadConversations() {
-  if (!state.selectedPatient) return;
+  if (!state.selectedPatient) return null;
   const token = state.patientToken;
   try {
     const data = await apiJson(`/api/patients/${encodeURIComponent(state.selectedPatient.id)}/conversations`);
     if (token !== state.patientToken) return;
     show(el.convSection, true);
     el.convList.textContent = "";
-    if (!data.conversations.length) { const d = document.createElement("div"); d.className = "patient-meta"; d.textContent = "No saved conversations yet."; el.convList.appendChild(d); return; }
+    if (!data.conversations.length) { const d = document.createElement("div"); d.className = "patient-meta"; d.textContent = "No saved conversations yet."; el.convList.appendChild(d); return data.conversations; }
     for (const c of data.conversations) {
       const btn = document.createElement("button");
       btn.type = "button"; btn.className = "conv-item" + (c.conversation_id === state.conversationId ? " active" : "");
@@ -280,15 +300,18 @@ async function loadConversations() {
       btn.addEventListener("click", () => resumeConversation(c.conversation_id));
       el.convList.appendChild(btn);
     }
-  } catch (err) { /* non-fatal */ }
+    return data.conversations;
+  } catch (err) { return null; /* non-fatal */ }
 }
 
-async function resumeConversation(cid) {
+async function resumeConversation(cid, opts = {}) {
   const token = state.patientToken;
   showError("");
   try {
     const d = await apiJson(`/api/conversations/${encodeURIComponent(cid)}`);
     if (token !== state.patientToken) return;
+    // Auto-resume must never overwrite something the user already started typing/sending.
+    if (opts.auto && (state.conversationId || state.messages.length)) return;
     state.conversationId = cid;
     state.messages = d.messages.map((m) => ({
       role: m.role, content: m.content, sources: m.sources || [], findings: m.findings || [],
@@ -296,6 +319,9 @@ async function resumeConversation(cid) {
     }));
     state.chartChanged = d.chart_changed; state.omitted = 0;
     renderMessages();
+    setResumeNote(opts.auto
+      ? `Resumed your most recent conversation with this patient (${fmtTime(d.conversation.updated_at)}). Use "New Chat" to start a fresh one.`
+      : "");
     for (const b of el.convList.querySelectorAll(".conv-item")) b.classList.toggle("active", b.dataset.cid === cid);
   } catch (err) { showError(err.message); }
 }
@@ -481,10 +507,10 @@ el.logoutBtn.addEventListener("click", logout);
 el.searchPatientsBtn.addEventListener("click", searchPatients);
 el.patientSearchInput.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); searchPatients(); } });
 el.syncRagBtn.addEventListener("click", syncSelectedPatient);
-el.refreshChartBtn.addEventListener("click", () => { if (state.selectedPatient) selectPatient(state.selectedPatient.id); });
+el.refreshChartBtn.addEventListener("click", () => { if (state.selectedPatient) selectPatient(state.selectedPatient.id, { keepThread: true }); });
 el.clearPatientBtn.addEventListener("click", clearPatient);
-el.newThreadBtn.addEventListener("click", resetThread);
-el.newChatBtn.addEventListener("click", () => { if (state.streaming && state.abortController) state.abortController.abort(); showError(""); resetThread(); });
+el.newThreadBtn.addEventListener("click", startNewChat);
+el.newChatBtn.addEventListener("click", startNewChat);
 el.stopBtn.addEventListener("click", () => { if (state.abortController) state.abortController.abort(); });
 el.chatForm.addEventListener("submit", (e) => { e.preventDefault(); sendMessage(); });
 el.chatInput.addEventListener("input", () => { el.chatInput.style.height = "auto"; el.chatInput.style.height = Math.min(el.chatInput.scrollHeight, 160) + "px"; });

@@ -170,7 +170,10 @@ def read_dotenv(path: Path) -> dict[str, str]:
         if val[:1] in ("'", '"') and val.count(val[0]) >= 2:
             val = val[1:val.index(val[0], 1)]
         else:
-            val = re.split(r"\s+#", val, maxsplit=1)[0].strip()
+            if val.startswith("#"):          # empty value followed by a comment
+                val = ""
+            else:
+                val = re.split(r"\s+#", val, maxsplit=1)[0].strip()
         out[key] = val
     return out
 

@@ -17,7 +17,7 @@ This document describes how the MVP is built: the structure, the interfaces betw
 
 **Out of scope for the MVP:** CDS Hooks / cards, any write to OpenEMR, image or signal analysis, multi-process deployment, hash-chained audit, retention purge, chart diffing.
 
-**Status of evidence.** Design claims below are verified by the 109 automated tests only against a *fake* OpenEMR, a *fake* LLM and a deterministic stand-in embedder. Real-system behaviour is listed as an assumption in §14.
+**Status of evidence.** Design claims below are verified by the 111 automated tests only against a *fake* OpenEMR, a *fake* LLM and a deterministic stand-in embedder. Real-system behaviour is listed as an assumption in §14.
 
 ## 2. Design overview and principles
 
@@ -304,14 +304,14 @@ CDS Hooks routes (`/cds-services`) are not registered; they return 404.
 - Shows data-as-of time and index state (fresh, stale-refreshing, indexing), the warnings list (missing scopes, truncated fetch, skipped attachments), and the omitted-history banner.
 - Chat view renders sources and findings with each answer; unmatched numbers/dates are highlighted. A "Report problem" control posts to the report endpoint. A stop button aborts the stream.
 - Switching patient or logging out clears the in-memory thread and all patient state.
-- Saved conversations for the selected patient are listed and can be resumed; the chart-changed banner appears when applicable.
+- Saved conversations for the selected patient are listed. **Selecting a patient automatically resumes that user's most recent conversation** (a notice says so); a new conversation starts only on an explicit user action ("New Chat" / "New conversation"). Auto-resume never overwrites a thread the user has already started, and refreshing the chart keeps the current conversation, or the unsaved new chat. The chart-changed banner applies to a resumed conversation as usual.
 - Talks to the API with `fetch` and reads the SSE stream; sends `X-CSRF-Token` on writes.
 
 ## 13. Testability, verification and release gating
 
 - **Injection points:** `create_app(settings, *, llm, http_factory, clock)`, `set_embedding_override`, injectable clocks in `SessionStore`/`RateLimiter`.
 - **Fakes** (`tests/fakes.py`): `FakeEMR` (OIDC + FHIR via `httpx.MockTransport`), `FakeLLM`, `fake_embed`.
-- **Suite (109 tests):** config/auth 36, data 40, chat 27, UI 3 (real Chromium via Playwright, asserting zero CSP violations), release 2. Requirement-to-test mapping is `tests/trace.yaml`.
+- **Suite (111 tests):** config/auth 36, data 40, chat 27, UI 3 (real Chromium via Playwright, asserting zero CSP violations), release 2. Requirement-to-test mapping is `tests/trace.yaml`.
 - **`scripts/release_gate.py`** reads `tests/trace.yaml`, `soup.yaml`, `reports/eval.json` and `reports/inspection-records.yaml` and writes `reports/traceability.md`. It blocks on: a requirement without a passing record, evals below threshold, SOUP review not current, a hazard control with no evidence. **It reports BLOCKED today by design.**
 - **`eval/`**: fixtures for scope refusal, absence phrasing, groundedness and prompt injection, scored heuristically against a live LLM. Must be re-run when `LLM_MODEL`, `PROMPT_VERSION` or `FASTEMBED_MODEL` changes.
 - **Configuration baseline:** `/api/health` exposes versions and digests so a deployed build can be matched to the release record.
