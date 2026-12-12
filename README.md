@@ -59,7 +59,7 @@ Chat request flow:
 6. The request waits its turn in a bounded LLM queue, and the answer streams back over server-sent events: `conversation`, `status`, `sources`, `findings`, `delta`, `verification`, `done`.
 7. The exchange is saved atomically with provenance, and the action is audited.
 
-For the full design, see [`docs/minimal-feature/SDD-MVP.md`](src/cds-service/docs/SDD-MVP.md).
+For the full design, see [`docs/minimal-feature/SDD-MVP.md`](docs/minimal-feature/SDD-MVP.md).
 
 ## Repository layout
 
@@ -167,10 +167,10 @@ All documents in `docs/` are **unreviewed, unsigned drafts**. They illustrate an
 
 | Document | Content |
 |---|---|
-| `PRD-MVP.md` | Product requirements, scope and intended use |
-| `SRS-MVP.md` | Software requirements |
-| `SDD-MVP.md` | Software design |
-| `RMP-MVP.md` / `.xlsx` | Risk management plan, hazards, controls and open decisions |
+| `PRD-MVP.md`(docs/minimal-feature/PRD-MVP.md) | Product requirements, scope and intended use |
+| `SRS-MVP.md`(docs/minimal-feature/SRS-MVP.md) | Software requirements |
+| `SDD-MVP.md`(docs/minimal-feature/SDD-MVP.md) | Software design |
+| `RMP-MVP.md`(docs/minimal-feature/RMP-MVP.md) / `.xlsx` | Risk management plan, hazards, controls and open decisions |
 
 ## Limitations and security notes
 
