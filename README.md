@@ -186,6 +186,9 @@ All documents in `docs/` are **unreviewed, unsigned drafts**. They illustrate an
 - **Not yet written:** the IEC 62304 development plan, unit-level design notes, integration and system test protocols, and the release record.
 
 To report a vulnerability, see `SECURITY.md` once it is added. Do not open a public issue containing patient data or credentials.
+## Screenshot
+<img width="1911" height="840" alt="image" src="https://github.com/user-attachments/assets/1dc77ccc-c168-4715-bc74-14c483cf4da8" />
+
 
 ## License and third-party software
 
