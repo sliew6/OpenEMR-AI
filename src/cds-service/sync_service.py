@@ -18,7 +18,7 @@ from fhir_ingest import (
     filter_entered_in_error,
     format_patient_card,
 )
-from openemr import OpenEMRClient
+from openemr import OpenEMRClient, UpstreamError
 from pipeline import build_structured, compute_findings
 
 
@@ -66,7 +66,12 @@ class SyncService:
             # Operator choice (SHOW_OPTIONAL_SCOPE_WARNINGS=false): hide only "optional scope not enabled" notes.
             # Truncation, query-error and attachment warnings are always kept.
             warnings = [w for w in warnings if not w.startswith("Optional scope '")]
+        pt_status = bundle.pop("_patient_status", 200)
         patient_res = bundle.get("patient", {})
+        if pt_status != 200:
+            if pt_status == 404:
+                raise PatientNotFound(patient_id)
+            raise UpstreamError(pt_status)
         if not isinstance(patient_res, dict) or patient_res.get("resourceType") != "Patient":
             raise PatientNotFound(patient_id)
         bundle, _removed = filter_entered_in_error(bundle)

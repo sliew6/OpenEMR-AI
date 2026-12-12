@@ -23,9 +23,20 @@ ROOT = Path(__file__).resolve().parent.parent
 REPORTS = ROOT / "reports"
 
 
+def _doc_path(filename: str) -> Path:
+    for candidate in (
+        ROOT / "docs" / filename,
+        ROOT.parent.parent / "docs" / "ClaudeMVP" / filename,
+        ROOT.parent.parent / "docs" / filename,
+    ):
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(f"Required doc '{filename}' not found under {ROOT / 'docs'} or {ROOT.parent.parent / 'docs'}")
+
+
 def srs_items() -> dict[str, list[str]]:
     items = {}
-    for line in (ROOT / "docs" / "SRS-MVP.md").read_text().splitlines():
+    for line in _doc_path("SRS-MVP.md").read_text(encoding="utf-8").splitlines():
         m = re.match(r"\| \*\*(SRS-MVP-[A-Z]+-\d+)\*\*", line)
         if m:
             cells = [c.strip() for c in line.strip().strip("|").split("|")]
@@ -110,7 +121,7 @@ def main() -> int:
             problems.append(f"SOUP: '{i['name']}' anomaly review missing or older than {soup['max_review_age_days']} days")
 
     # hazard -> control traceability
-    rmp = (ROOT / "docs" / "RMP-MVP.md").read_text()
+    rmp = _doc_path("RMP-MVP.md").read_text(encoding="utf-8")
     verified_ids = {sid for sid, status, notes in rows if "OPEN" not in status}
     haz_rows = []
     for hid, rest in re.findall(r"^\| (HAZ-\d+) \|(.*)$", rmp, re.M):

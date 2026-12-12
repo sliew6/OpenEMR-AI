@@ -7,6 +7,7 @@ import logging
 import re
 import time
 import uuid
+from contextlib import aclosing
 from pathlib import Path
 from typing import Any, Literal
 
@@ -195,9 +196,13 @@ def create_app(
     async def authorize_patient(sess: Session, patient_id: str) -> dict[str, Any]:
         """Verify the user may read this patient using THEIR delegated token (SRS-MVP-SEC-004)."""
         check_pid(patient_id)
+        now = clock()
+        if len(authz_cache) > 500:
+            for k in [k for k, (exp, _) in authz_cache.items() if now >= exp]:
+                authz_cache.pop(k, None)
         key = (sess.user_id, patient_id)
         hit = authz_cache.get(key)
-        if hit and clock() < hit[0]:
+        if hit and now < hit[0]:
             return hit[1]
         try:
             status, res = await emr.read_patient(sess, patient_id)
@@ -458,6 +463,12 @@ def create_app(
             else:
                 cid = store.create_conversation(pid, sess.user_id, user_text[:60])
                 conv, created_here = store.get_conversation(cid), True
+        if not history and payload.messages and len(payload.messages) > 1:
+            history = [
+                {"role": m["role"], "content": m["content"]}
+                for m in payload.messages[:-1]
+                if m.get("role") in ("user", "assistant") and m.get("content")
+            ]
         window, omitted = window_history(history, s.max_context_history_messages)
         store.audit(sess.user_id, "chat_query", patient_id=pid, detail={"rag": payload.use_rag,
                                                                         "chart": payload.include_chart_context})
@@ -560,12 +571,15 @@ def create_app(
 
                 # bounded LLM queue (OPS-004)
                 try:
-                    async for pos in queue.turn():
-                        yield _sse({"status": {"queue_position": pos}})
+                    async with aclosing(queue.turn()) as q_iter:
+                        async for pos in q_iter:
+                            yield _sse({"status": {"queue_position": pos}})
                     slot = True
                 except QueueTimeout:
-                    yield _sse({"error": "Model busy; please retry", "correlation_id": correlation_id.get()})
                     persist(False)
+                    if created_here and conv:
+                        yield _sse({"conversation_deleted": {"conversation_id": conv["conversation_id"]}})
+                    yield _sse({"error": "Model busy; please retry", "correlation_id": correlation_id.get()})
                     return
 
                 t_l = time.perf_counter()
@@ -576,6 +590,8 @@ def create_app(
                 except Exception as exc:
                     log.error("llm_error", extra={"exc_type": type(exc).__name__})
                     persist(True)
+                    if created_here and not "".join(content_parts).strip() and conv:
+                        yield _sse({"conversation_deleted": {"conversation_id": conv["conversation_id"]}})
                     yield _sse({"error": "The language model failed to respond", "correlation_id": correlation_id.get()})
                     return
                 log.info("llm", extra={"latency_ms": round((time.perf_counter() - t_l) * 1000, 1)})
@@ -599,12 +615,20 @@ def create_app(
                 persist(True)
                 raise
             except PatientNotFound:
+                persist(False)
+                if created_here and conv:
+                    yield _sse({"conversation_deleted": {"conversation_id": conv["conversation_id"]}})
                 yield _sse({"error": "Patient not found", "correlation_id": correlation_id.get()})
             except (UpstreamError, HTTPException):
+                persist(False)
+                if created_here and conv:
+                    yield _sse({"conversation_deleted": {"conversation_id": conv["conversation_id"]}})
                 yield _sse({"error": "OpenEMR is unavailable or access was denied", "correlation_id": correlation_id.get()})
             except Exception as exc:
                 log.error("chat_error", extra={"exc_type": type(exc).__name__})
                 persist(True)
+                if created_here and not "".join(content_parts).strip() and conv:
+                    yield _sse({"conversation_deleted": {"conversation_id": conv["conversation_id"]}})
                 yield _sse({"error": "Unexpected error", "correlation_id": correlation_id.get()})
             finally:
                 if slot:

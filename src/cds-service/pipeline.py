@@ -245,7 +245,8 @@ _UNITS = (r"mg/dL|mmol/L|g/dL|mEq/L|ng/mL|pg/mL|mIU/L|IU/L|U/L|mL/min/1\.73\s?m2
 _VALUE_RE = re.compile(rf"(?<![\w.])(\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?|\d+(?:\.\d+)?)\s?({_UNITS})(?![A-Za-z])")
 _BP_RE = re.compile(r"(?<![\w/])(\d{2,3})/(\d{2,3})(?![\d/])(?:\s?mmHg)?")
 _NUM_RE = re.compile(r"\d+(?:\.\d+)?")
-_ISO_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+_THOUSANDS_COMMA_RE = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
+_ISO_RE = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)")
 _US_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b")
 _MONTHS = {m: i for i, m in enumerate(
     ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
@@ -283,7 +284,8 @@ def _decimals(s: str) -> int:
 
 def verify_answer(answer: str, context_text: str) -> dict[str, list[dict[str, str]]]:
     """Flag-only check. Values/dates in `answer` not present in `context_text` are returned as unmatched."""
-    ctx_nums = [n.replace(",", "") for n in _NUM_RE.findall(context_text.replace(",", ""))]
+    normalized_ctx = _THOUSANDS_COMMA_RE.sub("", context_text)
+    ctx_nums = _NUM_RE.findall(normalized_ctx)
     ctx_floats = []
     for n in ctx_nums:
         try:

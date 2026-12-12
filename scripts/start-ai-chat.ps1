@@ -7,7 +7,7 @@
 param(
     [string]$Model = "gemma-3-4b-it-abliterated",
     [int]$LmStudioPort = 1234,
-    [int]$FastApiPort = 8000,
+    [int]$FastApiPort = 8090,
     [int]$ContextLength = 8192,
     [string]$Gpu = "max",
     [switch]$Reload,
@@ -93,10 +93,10 @@ else {
 }
 
 # 3. Start FastAPI service
-$env:LMSTUDIO_MODEL = $Model
-$env:LMSTUDIO_BASE_URL = "http://localhost:$LmStudioPort/v1"
+$env:LLM_MODEL = $Model
+$env:LLM_BASE_URL = "http://localhost:$LmStudioPort/v1"
 
-$ChatUrl = "http://127.0.0.1:$FastApiPort/"
+$ChatUrl = "http://localhost:$FastApiPort/"
 Write-Host "Starting OpenEMR AI Chat FastAPI server at $ChatUrl ..." -ForegroundColor Cyan
 if ($OpenBrowser) {
     Start-Process $ChatUrl
@@ -104,7 +104,7 @@ if ($OpenBrowser) {
 
 Push-Location $ServiceDir
 try {
-    $UvicornArgs = @("main:app", "--host", "127.0.0.1", "--port", "$FastApiPort")
+    $UvicornArgs = @("main:create_app", "--factory", "--host", "127.0.0.1", "--port", "$FastApiPort")
     if ($Reload) {
         $UvicornArgs += "--reload"
     }

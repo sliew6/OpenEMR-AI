@@ -378,13 +378,15 @@ async def fetch_attachment_texts(
                             if not body:
                                 warnings.append(f"Attachment {label} skipped: OpenEMR returned an empty body.")
                                 continue
-                            if len(body) > max_bytes:
-                                raise AttachmentTooLarge(f"attachment exceeds {max_bytes} bytes")
                             raw, eff_ctype = _unwrap_binary(body, hdr_ctype, ctype)
                             if raw is None:
+                                if len(body) > max_bytes:
+                                    raise AttachmentTooLarge(f"attachment exceeds {max_bytes} bytes")
                                 warnings.append(f"Attachment {label} skipped: Binary resource carried no data "
                                                 f"(content type {hdr_ctype or 'unknown'}).")
                                 continue
+                            if len(raw) > max_bytes:
+                                raise AttachmentTooLarge(f"attachment exceeds {max_bytes} bytes")
                         else:
                             status, bin_res = await fhir_get(att_url)
                             if status != 200 or not isinstance(bin_res, dict) or not bin_res.get("data"):
@@ -426,7 +428,10 @@ async def fetch_full_patient_bundle(
     bundle: dict[str, Any] = {}
 
     pt_status, pt_res = await fhir_get(fhir_url(fhir_base, f"Patient/{patient_id}"))
+    bundle["_patient_status"] = pt_status
     bundle["patient"] = pt_res if pt_status == 200 else {}
+    if pt_status != 200:
+        return bundle, warnings, {}
 
     core = {
         "conditions": "Condition", "observations": "Observation", "medications": "MedicationRequest",

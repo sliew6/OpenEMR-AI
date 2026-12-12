@@ -81,8 +81,11 @@ class OpenEMRClient:
             raise UpstreamError(None) from exc
 
     def raw_getter_for(self, session: Any, client: httpx.AsyncClient, max_bytes: int):
+        # Allow base64 JSON envelope overhead (~1.37x); decoded byte limit is enforced in fhir_ingest.
+        wire_limit = int(max_bytes * 1.4) + 2048
+
         async def _raw(url: str) -> tuple[int, bytes, str]:
-            return await self.get_raw(session, url, client, max_bytes)
+            return await self.get_raw(session, url, client, wire_limit)
         return _raw
 
     def getter_for(self, session: Any, client: httpx.AsyncClient):

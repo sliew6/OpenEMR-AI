@@ -435,3 +435,38 @@ async def test_baseline_reported_in_health_and_messages(env):
     b = (await c.get("/api/health")).json()["baseline"]
     assert {"app_version", "prompt_version", "source_revision", "image_digest", "requirements_lock_sha256"} <= set(b)
     assert len(b["requirements_lock_sha256"]) == 64
+
+
+async def test_failed_new_conversation_emits_deleted_event(tmp_path):
+    e = Env(tmp_path, llm_queue_timeout_seconds=1)
+    e.app.state.queue.poll = 0.1
+    c = await e.login("alice")
+    await chat(c, message="warm up")
+    gen = e.app.state.queue.turn()
+    async for _ in gen:
+        pass
+    ev = await chat(c, message="will fail")
+    e.app.state.queue.release()
+    created_cid = ev[0]["conversation"]["conversation_id"]
+    assert any(x.get("conversation_deleted", {}).get("conversation_id") == created_cid for x in ev)
+    assert ev[-1]["error"] == "Model busy; please retry"
+
+
+async def test_non_patient_chat_uses_messages_history(env):
+    c = await env.login("alice")
+    ev = await chat(
+        c,
+        patient_id=None,
+        messages=[
+            {"role": "user", "content": "First general question"},
+            {"role": "assistant", "content": "First general reply"},
+            {"role": "user", "content": "Second general question"},
+        ],
+    )
+    assert "done" in kinds(ev)
+    sent_msgs = env.llm.prompts[-1][1:]
+    assert [m["content"] for m in sent_msgs] == [
+        "First general question",
+        "First general reply",
+        "Second general question",
+    ]

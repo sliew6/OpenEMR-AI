@@ -53,6 +53,13 @@ class SessionStore:
     def create(self, *, user_id: str, display_name: str, access_token: str, refresh_token: str | None,
                expires_in: int) -> Session:
         now = self.clock()
+        if len(self._sessions) > 100:
+            expired = [
+                sid for sid, s in self._sessions.items()
+                if now > s.hard_expiry or now - s.last_seen > self.s.session_idle_minutes * 60
+            ]
+            for sid in expired:
+                self._sessions.pop(sid, None)
         role = self.s.role_for(user_id)
         absolute = now + self.s.session_absolute_hours * 3600
         # Session may not outlive the delegated token unless it can be refreshed.
@@ -238,6 +245,10 @@ class RateLimiter:
 
     def allow(self, key: str, limit: int) -> bool:
         now = self.clock()
+        if len(self._hits) > 1000:
+            stale = [k for k, q in self._hits.items() if not q or now - q[-1] > 60]
+            for k in stale:
+                self._hits.pop(k, None)
         dq = self._hits[key]
         while dq and now - dq[0] > 60:
             dq.popleft()

@@ -81,12 +81,27 @@ function formatInline(text) {
 }
 
 function markUnverified(escapedLine, unmatched) {
-  let out = escapedLine;
-  for (const u of unmatched) {
-    const needle = escapeHtml(u.text);
-    if (needle) out = out.split(needle).join(`<mark class="unverified" title="not found in chart context">${needle}</mark>`);
+  const needles = [...new Set((unmatched || []).map((u) => escapeHtml(u.text)).filter(Boolean))]
+    .sort((a, b) => b.length - a.length);
+  if (!needles.length) return escapedLine;
+  const spans = [];
+  for (const needle of needles) {
+    let idx = escapedLine.indexOf(needle);
+    while (idx !== -1) {
+      const end = idx + needle.length;
+      if (!spans.some(([s, e]) => idx < e && end > s)) spans.push([idx, end]);
+      idx = escapedLine.indexOf(needle, idx + needle.length);
+    }
   }
-  return out;
+  if (!spans.length) return escapedLine;
+  spans.sort((a, b) => a[0] - b[0]);
+  let out = "", pos = 0;
+  for (const [s, e] of spans) {
+    out += escapedLine.slice(pos, s) +
+      `<mark class="unverified" title="not found in chart context">${escapedLine.slice(s, e)}</mark>`;
+    pos = e;
+  }
+  return out + escapedLine.slice(pos);
 }
 
 function renderMarkdown(raw, unmatched) {
@@ -418,6 +433,9 @@ function setStreamingUI(active) {
 }
 
 function handleEvent(payload, assistantMsg) {
+  if (payload.conversation_deleted && state.conversationId === payload.conversation_deleted.conversation_id) {
+    state.conversationId = null;
+  }
   if (payload.error) throw new Error(payload.error + (payload.correlation_id ? ` (ref ${payload.correlation_id})` : ""));
   if (payload.conversation) {
     state.conversationId = payload.conversation.conversation_id;
@@ -445,6 +463,8 @@ async function sendMessage(overrideText = null) {
   if (overrideText === null) { el.chatInput.value = ""; el.chatInput.style.height = "auto"; }
 
   const patientAtSend = state.patientToken;
+  const hadConv = Boolean(state.conversationId);
+  setResumeNote("");
   state.messages.push({ role: "user", content: text, created_at: new Date().toISOString() });
   const assistantMsg = { role: "assistant", content: "", sources: [], findings: [], verification: null };
   state.messages.push(assistantMsg);
@@ -471,13 +491,27 @@ async function sendMessage(overrideText = null) {
       const events = buffer.split("\n\n"); buffer = events.pop() || "";
       for (const evt of events) for (const line of evt.split("\n")) {
         if (!line.startsWith("data: ")) continue;
-        if (patientAtSend !== state.patientToken) return;     // patient switched: drop late frames
+        if (patientAtSend !== state.patientToken) { controller.abort(); return; }  // patient switched: abort & drop late frames
         handleEvent(JSON.parse(line.slice(6)), assistantMsg);
       }
     }
     await loadConversations();
   } catch (err) {
-    if (err.name !== "AbortError") { showError(err.message || String(err)); if (!assistantMsg.content) state.messages.pop(); }
+    if (err.name === "AbortError") {
+      if (assistantMsg.content) {
+        assistantMsg.aborted = true;
+        if (patientAtSend === state.patientToken) loadConversations();
+      } else {
+        state.messages.pop();
+        if (!hadConv) state.conversationId = null;
+      }
+    } else {
+      showError(err.message || String(err));
+      if (!assistantMsg.content) {
+        state.messages.pop();
+        if (!hadConv) state.conversationId = null;
+      }
+    }
   } finally {
     state.abortController = null; setStreamingUI(false);
     if (patientAtSend === state.patientToken) renderMessages();

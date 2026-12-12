@@ -6,9 +6,10 @@ import json
 import sqlite3
 import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
@@ -80,7 +81,7 @@ class AppStore:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        with self._conn() as conn:
+        with self._tx() as conn:
             conn.executescript(SCHEMA)
 
     def _conn(self) -> sqlite3.Connection:
@@ -90,9 +91,31 @@ class AppStore:
         conn.execute("PRAGMA foreign_keys=ON;")
         return conn
 
+    @contextmanager
+    def _read_conn(self) -> Iterator[sqlite3.Connection]:
+        conn = self._conn()
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _tx(self, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        conn = self._conn()
+        try:
+            if immediate:
+                conn.execute("BEGIN IMMEDIATE")
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
     def check(self) -> bool:
         try:
-            with self._conn() as conn:
+            with self._read_conn() as conn:
                 conn.execute("SELECT 1 FROM conversations LIMIT 1")
             return True
         except sqlite3.Error:
@@ -102,26 +125,26 @@ class AppStore:
 
     def create_conversation(self, patient_id: str, user_id: str, title: str) -> str:
         cid, now = str(uuid.uuid4()), utcnow()
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             conn.execute(
                 "INSERT INTO conversations (conversation_id, patient_id, user_id, title, created_at, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?)", (cid, patient_id, user_id, title[:120], now, now))
         return cid
 
     def get_conversation(self, conversation_id: str) -> dict[str, Any] | None:
-        with self._conn() as conn:
+        with self._read_conn() as conn:
             row = conn.execute("SELECT * FROM conversations WHERE conversation_id = ?", (conversation_id,)).fetchone()
         return dict(row) if row else None
 
     def list_conversations(self, patient_id: str, user_id: str) -> list[dict[str, Any]]:
-        with self._conn() as conn:
+        with self._read_conn() as conn:
             rows = conn.execute(
                 "SELECT conversation_id, title, created_at, updated_at FROM conversations "
                 "WHERE patient_id = ? AND user_id = ? ORDER BY updated_at DESC", (patient_id, user_id)).fetchall()
         return [dict(r) for r in rows]
 
     def get_messages(self, conversation_id: str) -> list[dict[str, Any]]:
-        with self._conn() as conn:
+        with self._read_conn() as conn:
             rows = conn.execute("SELECT * FROM messages WHERE conversation_id = ? ORDER BY seq", (conversation_id,)).fetchall()
         out = []
         for r in rows:
@@ -133,7 +156,7 @@ class AppStore:
         return out
 
     def get_message(self, message_id: str) -> dict[str, Any] | None:
-        with self._conn() as conn:
+        with self._read_conn() as conn:
             row = conn.execute(
                 "SELECT m.*, c.patient_id, c.user_id AS owner_id FROM messages m "
                 "JOIN conversations c ON c.conversation_id = m.conversation_id WHERE m.message_id = ?",
@@ -141,7 +164,7 @@ class AppStore:
         return dict(row) if row else None
 
     def delete_conversation(self, conversation_id: str) -> bool:
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             conn.execute("DELETE FROM problem_reports WHERE message_id IN "
                          "(SELECT message_id FROM messages WHERE conversation_id = ?)", (conversation_id,))
             cur = conn.execute("DELETE FROM conversations WHERE conversation_id = ?", (conversation_id,))
@@ -162,31 +185,25 @@ class AppStore:
         """Persist the user message and the assistant message atomically (SRS-MVP-HIS-003)."""
         now = utcnow()
         mid_user, mid_asst = str(uuid.uuid4()), str(uuid.uuid4())
-        with self._lock, self._conn() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                seq = (conn.execute("SELECT COALESCE(MAX(seq), 0) FROM messages WHERE conversation_id = ?",
-                                    (conversation_id,)).fetchone()[0])
-                conn.execute(
-                    "INSERT INTO messages (message_id, conversation_id, seq, role, content, created_at) "
-                    "VALUES (?, ?, ?, 'user', ?, ?)", (mid_user, conversation_id, seq + 1, user_text, now))
-                conn.execute(
-                    "INSERT INTO messages (message_id, conversation_id, seq, role, content, aborted, sources_json, "
-                    "findings_json, verification_json, provenance_json, created_at) "
-                    "VALUES (?, ?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?)",
-                    (mid_asst, conversation_id, seq + 2, assistant_text, int(aborted),
-                     json.dumps(sources) if sources is not None else None,
-                     json.dumps(findings) if findings is not None else None,
-                     json.dumps(verification) if verification is not None else None,
-                     json.dumps(provenance) if provenance is not None else None, now))
-                snap = (provenance or {}).get("snapshot_hash")
-                conn.execute(
-                    "UPDATE conversations SET updated_at = ?, last_snapshot_hash = COALESCE(?, last_snapshot_hash) "
-                    "WHERE conversation_id = ?", (now, snap, conversation_id))
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
+        with self._lock, self._tx(immediate=True) as conn:
+            seq = (conn.execute("SELECT COALESCE(MAX(seq), 0) FROM messages WHERE conversation_id = ?",
+                                (conversation_id,)).fetchone()[0])
+            conn.execute(
+                "INSERT INTO messages (message_id, conversation_id, seq, role, content, created_at) "
+                "VALUES (?, ?, ?, 'user', ?, ?)", (mid_user, conversation_id, seq + 1, user_text, now))
+            conn.execute(
+                "INSERT INTO messages (message_id, conversation_id, seq, role, content, aborted, sources_json, "
+                "findings_json, verification_json, provenance_json, created_at) "
+                "VALUES (?, ?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?)",
+                (mid_asst, conversation_id, seq + 2, assistant_text, int(aborted),
+                 json.dumps(sources) if sources is not None else None,
+                 json.dumps(findings) if findings is not None else None,
+                 json.dumps(verification) if verification is not None else None,
+                 json.dumps(provenance) if provenance is not None else None, now))
+            snap = (provenance or {}).get("snapshot_hash")
+            conn.execute(
+                "UPDATE conversations SET updated_at = ?, last_snapshot_hash = COALESCE(?, last_snapshot_hash) "
+                "WHERE conversation_id = ?", (now, snap, conversation_id))
         return mid_asst
 
     # --- audit ---
@@ -196,7 +213,7 @@ class AppStore:
         """Append-only. `detail` must be non-PHI operational metadata."""
         if action not in AUDIT_ACTIONS:
             raise ValueError(f"unknown audit action {action}")
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             conn.execute(
                 "INSERT INTO audit_events (event_id, timestamp, user_id, patient_id, action, outcome, detail_json) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -210,7 +227,7 @@ class AppStore:
                 clauses.append(f"{col} = ?")
                 args.append(val)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._conn() as conn:
+        with self._read_conn() as conn:
             rows = conn.execute(f"SELECT * FROM audit_events {where} ORDER BY seq DESC LIMIT ?", (*args, min(limit, 1000))).fetchall()
         return [dict(r) for r in rows]
 
@@ -220,14 +237,14 @@ class AppStore:
         if category not in PROBLEM_CATEGORIES:
             raise ValueError("invalid category")
         rid = str(uuid.uuid4())
-        with self._lock, self._conn() as conn:
+        with self._lock, self._tx() as conn:
             conn.execute(
                 "INSERT INTO problem_reports (report_id, message_id, user_id, category, comment, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?)", (rid, message_id, user_id, category, (comment or "")[:max_chars] or None, utcnow()))
         return rid
 
     def list_problem_reports(self, status: str | None = None) -> list[dict[str, Any]]:
-        with self._conn() as conn:
+        with self._read_conn() as conn:
             if status:
                 rows = conn.execute("SELECT r.*, m.provenance_json FROM problem_reports r JOIN messages m ON m.message_id = r.message_id "
                                     "WHERE r.status = ? ORDER BY r.created_at DESC", (status,)).fetchall()

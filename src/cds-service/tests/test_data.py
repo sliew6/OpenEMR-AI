@@ -345,3 +345,11 @@ def test_legacy_index_migrates(tmp_path):
                        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
     conn.commit(); conn.close()
     assert rag_store.get_index_status("p1", "default")["chunk_count"] == 0
+
+
+def test_verification_handles_iso_timestamps_and_csv_ids():
+    ctx = "Glucose value=7.89 mmol/L date=2024-03-03T14:30:00Z | ids=10,20"
+    assert dict(extract_dates(ctx)) == {"2024-03-03": "2024-03-03"}
+    assert verify_answer("Glucose 7.89 mmol/L on 2024-03-03.", ctx)["unmatched"] == []
+    bad = verify_answer("Dose 1020 mg on 2024-03-03.", ctx)["unmatched"]
+    assert bad == [{"text": "1020 mg", "kind": "value"}]
