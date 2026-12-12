@@ -60,8 +60,9 @@ class SyncService:
                 patient_id=patient_id, fhir_base=self.s.fhir_base, active_scopes=self.s.openemr_scopes,
                 fhir_get=self.client.getter_for(session, http), max_pages=self.s.fhir_max_pages,
                 max_bytes=self.s.max_attachment_bytes, max_pdf_pages=self.s.max_pdf_pages,
-                parse_timeout=self.s.attachment_parse_timeout_sec)
-        if not self.s.show_optional_scope_warnings:
+                parse_timeout=self.s.attachment_parse_timeout_sec,
+                raw_get=self.client.raw_getter_for(session, http, self.s.max_attachment_bytes))
+        if not getattr(self.s, "show_optional_scope_warnings", True):
             # Operator choice (SHOW_OPTIONAL_SCOPE_WARNINGS=false): hide only "optional scope not enabled" notes.
             # Truncation, query-error and attachment warnings are always kept.
             warnings = [w for w in warnings if not w.startswith("Optional scope '")]

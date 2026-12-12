@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import html
 import io
 import re
@@ -301,6 +302,25 @@ async def _parse_with_limits(raw: bytes, ctype: str, max_bytes: int, max_pages: 
     return await asyncio.wait_for(asyncio.to_thread(extract_attachment_text, raw, ctype, max_pages), timeout)
 
 
+def _unwrap_binary(body: bytes, header_ctype: str, attachment_ctype: str) -> tuple[bytes | None, str]:
+    """OpenEMR may answer a Binary read with a FHIR Binary JSON (base64 `data`) or with the raw document."""
+    h = (header_ctype or "").lower()
+    looks_json = "json" in h or body[:1] in (b"{", b" ", b"\n")
+    if looks_json:
+        try:
+            doc = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            doc = None
+        if isinstance(doc, dict) and doc.get("resourceType") in ("Binary", None) and ("data" in doc or doc.get("resourceType") == "Binary"):
+            data = doc.get("data")
+            if not data:
+                return None, ""
+            return base64.b64decode(data, validate=False), str(doc.get("contentType") or attachment_ctype)
+        if isinstance(doc, dict) and "json" in h:
+            return None, ""          # some other JSON (for example an OperationOutcome)
+    return body, (header_ctype.split(";")[0].strip() if header_ctype else attachment_ctype)
+
+
 async def fetch_attachment_texts(
     bundle: dict[str, Any],
     fhir_base: str,
@@ -309,6 +329,7 @@ async def fetch_attachment_texts(
     max_bytes: int = 5_000_000,
     max_pdf_pages: int = 50,
     parse_timeout: float = 10.0,
+    raw_get: Callable[[str], Awaitable[tuple[int, bytes, str]]] | None = None,
 ) -> tuple[dict[str, str], list[str]]:
     extracted: dict[str, str] = {}
     warnings: list[str] = []
@@ -349,14 +370,32 @@ async def fetch_attachment_texts(
                         if not is_allowed_binary_url(att_url, fhir_base):
                             warnings.append(f"Attachment {label} skipped: URL outside the OpenEMR FHIR base.")
                             continue
-                        status, bin_res = await fhir_get(att_url)
-                        if status != 200 or not isinstance(bin_res, dict) or not bin_res.get("data"):
-                            warnings.append(f"Attachment {label} could not be fetched (HTTP {status}).")
-                            continue
-                        raw = base64.b64decode(bin_res["data"], validate=False)
-                        text = await _parse_with_limits(
-                            raw, str(bin_res.get("contentType") or ctype), max_bytes, max_pdf_pages, parse_timeout
-                        )
+                        if raw_get is not None:
+                            status, body, hdr_ctype = await raw_get(att_url)
+                            if status != 200:
+                                warnings.append(f"Attachment {label} could not be fetched (HTTP {status}).")
+                                continue
+                            if not body:
+                                warnings.append(f"Attachment {label} skipped: OpenEMR returned an empty body.")
+                                continue
+                            if len(body) > max_bytes:
+                                raise AttachmentTooLarge(f"attachment exceeds {max_bytes} bytes")
+                            raw, eff_ctype = _unwrap_binary(body, hdr_ctype, ctype)
+                            if raw is None:
+                                warnings.append(f"Attachment {label} skipped: Binary resource carried no data "
+                                                f"(content type {hdr_ctype or 'unknown'}).")
+                                continue
+                        else:
+                            status, bin_res = await fhir_get(att_url)
+                            if status != 200 or not isinstance(bin_res, dict) or not bin_res.get("data"):
+                                warnings.append(f"Attachment {label} could not be fetched (HTTP {status}).")
+                                continue
+                            raw = base64.b64decode(bin_res["data"], validate=False)
+                            eff_ctype = str(bin_res.get("contentType") or ctype)
+                        text = await _parse_with_limits(raw, eff_ctype, max_bytes, max_pdf_pages, parse_timeout)
+                        if not text:
+                            warnings.append(f"Attachment {label} skipped: no extractable text "
+                                            f"(content type {eff_ctype or 'unknown'}; scanned images are not read).")
                     else:
                         continue
                     if text:
@@ -381,6 +420,7 @@ async def fetch_full_patient_bundle(
     max_bytes: int = 5_000_000,
     max_pdf_pages: int = 50,
     parse_timeout: float = 10.0,
+    raw_get: Callable[[str], Awaitable[tuple[int, bytes, str]]] | None = None,
 ) -> tuple[dict[str, Any], list[str], dict[str, str]]:
     warnings: list[str] = []
     bundle: dict[str, Any] = {}
@@ -419,7 +459,7 @@ async def fetch_full_patient_bundle(
 
     allow_binary = scope_allows_resource(active_scopes, "Binary")
     attachments, att_warnings = await fetch_attachment_texts(
-        bundle, fhir_base, fhir_get, allow_binary, max_bytes, max_pdf_pages, parse_timeout
+        bundle, fhir_base, fhir_get, allow_binary, max_bytes, max_pdf_pages, parse_timeout, raw_get
     )
     warnings.extend(att_warnings)
     return bundle, warnings, attachments

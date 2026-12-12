@@ -58,6 +58,33 @@ class OpenEMRClient:
             if own:
                 await client.aclose()
 
+    async def get_raw(self, session: Any, url: str, client: httpx.AsyncClient, max_bytes: int) -> tuple[int, bytes, str]:
+        """GET a document body (Binary). Returns (status, body, content-type); body is capped at max_bytes + 1."""
+        async def _once(force: bool):
+            token = await self.token_getter(session, force)
+            headers = {"Authorization": f"Bearer {token}", "Accept": "application/fhir+json, */*;q=0.8"}
+            async with client.stream("GET", url, headers=headers) as resp:
+                if resp.status_code != 200:
+                    return resp.status_code, b"", ""
+                body = bytearray()
+                async for chunk in resp.aiter_bytes():
+                    body += chunk
+                    if len(body) > max_bytes:
+                        break
+                return 200, bytes(body[: max_bytes + 1]), resp.headers.get("content-type", "")
+        try:
+            status, body, ctype = await _once(False)
+            if status == 401:
+                status, body, ctype = await _once(True)
+            return status, body, ctype
+        except httpx.HTTPError as exc:
+            raise UpstreamError(None) from exc
+
+    def raw_getter_for(self, session: Any, client: httpx.AsyncClient, max_bytes: int):
+        async def _raw(url: str) -> tuple[int, bytes, str]:
+            return await self.get_raw(session, url, client, max_bytes)
+        return _raw
+
     def getter_for(self, session: Any, client: httpx.AsyncClient):
         async def _get(url: str) -> tuple[int, dict[str, Any]]:
             return await self.get(session, url, client)
