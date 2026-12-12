@@ -1,8 +1,8 @@
 # OpenEMR Local AI Chart Assistant
 
-A local-first, **read-only** chart assistant for [OpenEMR](https://www.open-emr.org/). A clinician signs in through OpenEMR, selects a patient, and asks questions about that patient's chart. The service reads the chart through OpenEMR's FHIR R4 API **with the signed-in user's own token**, indexes it with hybrid retrieval, and answers with a locally hosted LLM. Inference runs on your machine, so no patient data is sent to a cloud model.
+A demo project for a local-first, **read-only** chart assistant for [OpenEMR](https://www.open-emr.org/). A clinician signs in through OpenEMR, selects a patient, and asks questions about that patient's chart. The service reads the chart through OpenEMR's FHIR R4 API **with the signed-in user's own token**, indexes it with hybrid retrieval, and answers with a locally hosted LLM. Inference runs on your machine, so no patient data is sent to a cloud model.
 
-> **Research and education only. Not for clinical use.** This is not a medical device and has not been validated for accuracy or safety. The model can miss or misstate chart facts. Use it only with synthetic or de-identified data. The regulatory status of the intended use is **undetermined** (see [`docs/RMP-MVP.md`](docs/minimal-feature/RMP-MVP.md) §2.4). Much of the code is generated using LLM. The software is provided as is, without warranty.
+> **Research and education only. Not for clinical use.** This is not a medical device and has not been validated for accuracy or safety. The model can miss or misstate chart facts. Use it only with synthetic or de-identified data. The regulatory status of the intended use is **undetermined** (see [`RMP-MVP.md`](docs/minimal-feature/RMP-MVP.md) §2.4). Much of the code is generated using LLM. The software is provided as is, without warranty.
 
 > **Not yet tested against real systems.** The 109 automated tests run against a fake OpenEMR, a fake LLM and a stand-in embedder. OpenEMR's real OIDC claims, refresh-token behaviour, per-user FHIR access control, the real embedding model and LM Studio have not been exercised end to end. See [`SETUP-MANUAL.md`](docs/SETUP-MANUAL.md) §10.
 
@@ -59,7 +59,7 @@ Chat request flow:
 6. The request waits its turn in a bounded LLM queue, and the answer streams back over server-sent events: `conversation`, `status`, `sources`, `findings`, `delta`, `verification`, `done`.
 7. The exchange is saved atomically with provenance, and the action is audited.
 
-For the full design, see [`docs/minimal-feature/SDD-MVP.md`](src/cds-service/docs/SDD-MVP.md).
+For the full design, see [`SDD-MVP.md`](docs/minimal-feature/SDD-MVP.md).
 
 ## Repository layout
 
@@ -167,10 +167,10 @@ All documents in `docs/` are **unreviewed, unsigned drafts**. They illustrate an
 
 | Document | Content |
 |---|---|
-| `PRD-MVP.md` | Product requirements, scope and intended use |
-| `SRS-MVP.md` | Software requirements |
-| `SDD-MVP.md` | Software design |
-| `RMP-MVP.md` / `.xlsx` | Risk management plan, hazards, controls and open decisions |
+| [`PRD-MVP.md`](docs/minimal-feature/PRD-MVP.md) | Product requirements, scope and intended use |
+| [`SRS-MVP.md`](docs/minimal-feature/SRS-MVP.md) | Software requirements |
+| [`SDD-MVP.md`](docs/minimal-feature/SDD-MVP.md) | Software design |
+| [`RMP-MVP.md`](docs/minimal-feature/RMP-MVP.md) / `.xlsx` | Risk management plan, hazards, controls and open decisions |
 
 ## Limitations and security notes
 
