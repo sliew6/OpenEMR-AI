@@ -170,7 +170,10 @@ All documents in `docs/` are **unreviewed, unsigned drafts**. They illustrate an
 | [`PRD-MVP.md`](docs/minimal-feature/PRD-MVP.md) | Product requirements, scope and intended use |
 | [`SRS-MVP.md`](docs/minimal-feature/SRS-MVP.md) | Software requirements |
 | [`SDD-MVP.md`](docs/minimal-feature/SDD-MVP.md) | Software design |
-| [`RMP-MVP.md`](docs/minimal-feature/RMP-MVP.md) / `.xlsx` | Risk management plan, hazards, controls and open decisions |
+| [`RMP-MVP.md`](docs/minimal-feature/RMP-MVP.md) | Risk management plan, hazards, controls and open decisions |
+| [`RMP-MVP.xlsx`](docs/minimal-feature/RMP-MVP.xlsx) | Risk Analysis worksheet |
+| [`Threat-Analysis-MVP.md`](docs/minimal-feature/Threat-Analysis-MVP.md) | Cybersecurity Threat Model |
+| [`Threat-Analysis-MVP.xlsx`](docs/minimal-feature/Threat-Analysis-MVP.xlsx) | Cybersecurity Threat Analysis worksheet |
 
 ## Limitations and security notes
 
